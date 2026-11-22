@@ -48,6 +48,12 @@ def normalize_url(url: str) -> str:
     return urlunsplit((scheme, host, path, query, ""))
 
 
+def group_key(title: str) -> str:
+    """Notices with the same normalised title are one alert (e.g. a national
+    notice listed on all 21 RRB regional pages, each with its own link)."""
+    return normalize_title(title)
+
+
 def notice_hash(title: str, url: str) -> str:
     """SHA-256 of normalised title + normalised URL. This is the dedup key."""
     key = normalize_title(title) + "\n" + normalize_url(url)
@@ -60,7 +66,12 @@ class Notice:
     url: str
     source: str
     seen_at: datetime = field(default_factory=utc_now)
+    category: str | None = None   # e.g. which tab of the page it was listed under
 
     @property
     def hash(self) -> str:
         return notice_hash(self.title, self.url)
+
+    @property
+    def group_key(self) -> str:
+        return group_key(self.title)

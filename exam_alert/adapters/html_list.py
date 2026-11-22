@@ -19,7 +19,7 @@ _SKIP_HREF_PREFIXES = ("#", "javascript:", "mailto:", "tel:")
 
 @register("html_list")
 class HtmlListAdapter(Adapter):
-    """Driven purely by config: `url` + `selector`.
+    """Driven purely by config: `url` + `selector` (+ optional `categories`).
 
     Each element the selector matches is one notice. If the element is an
     <a>, it is used directly; otherwise the first <a href> inside it is used
@@ -42,6 +42,12 @@ class HtmlListAdapter(Adapter):
         if base_tag:
             base_url = urljoin(base_url, base_tag["href"])
 
+        # Map each category container element to its category name.
+        containers: dict[int, str] = {}
+        for selector, category in self.config.categories.items():
+            for container in soup.select(selector):
+                containers.setdefault(id(container), category)
+
         now = utc_now()
         notices: list[Notice] = []
         seen: set[str] = set()
@@ -56,8 +62,9 @@ class HtmlListAdapter(Adapter):
             if not title:
                 continue
             url = requote_uri(urljoin(base_url, href))  # e.g. spaces -> %20
-            notice = Notice(title=title, url=url,
-                            source=self.config.name, seen_at=now)
+            category = next((containers[id(p)] for p in el.parents if id(p) in containers), None)
+            notice = Notice(title=title, url=url, source=self.config.name,
+                            seen_at=now, category=category)
             if notice.hash in seen:  # same item rendered twice on one page
                 continue
             seen.add(notice.hash)

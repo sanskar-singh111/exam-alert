@@ -1,7 +1,11 @@
 # Sources to watch. Each entry needs: name, url, selector, check_interval_minutes.
 #
+#   name      unique ID; it is stored in the database, so don't rename it.
+#   label     optional short name used in alerts ("Appeared on: Chandigarh, ...").
 #   selector  CSS selector matching ONE element per notice. If it matches an <a>,
 #             that link is used; otherwise the first <a href> inside it.
+#   categories optional {container selector: category}. A notice inside a matching
+#             container gets that category in the alert.
 #   adapter   optional, defaults to "html_list" (the generic, config-driven adapter).
 #   enabled   optional, set to false to pause a source.
 #   check_interval_minutes is never allowed below 5.
@@ -9,116 +13,143 @@
 # RRB regional sites: the old standalone domains (rrbcdg.gov.in, rrbmumbai.gov.in, ...)
 # have been merged into the unified portal https://rrb.indianrailways.gov.in/<region>.
 # Every URL below was fetched and verified on 2026-11-23: HTTP 200, valid SSL, and the
-# selector returned 200 notices (the "Updates" box: Pre-Exam / Exam / Post-Exam tabs,
-# i.e. notifications, e-call letters/admit cards, results, objection trackers/answer keys).
+# selector returned 200 notices (the "Updates" box with three tabs).
+#
+# All 21 regions are on ONE server, so they share the 15-minute interval and the
+# scheduler spreads them out: one request about every 43 seconds, never a burst.
 
 defaults:
   adapter: html_list
   selector: "#nav-tabContent li a"
-  check_interval_minutes: 30
+  check_interval_minutes: 15
+  categories:
+    "#nav-home": Pre-exam (notifications, applications)
+    "#nav-contact": Exam (admit cards, city intimation)
+    "#nav-profile": Post-exam (answer keys, results)
 
 sources:
   - name: RRB Ahmedabad
+    label: Ahmedabad
     url: https://rrb.indianrailways.gov.in/ahmedabad
     selector: "#nav-tabContent li a"
-    check_interval_minutes: 30
+    check_interval_minutes: 15
 
   - name: RRB Ajmer
+    label: Ajmer
     url: https://rrb.indianrailways.gov.in/ajmer
     selector: "#nav-tabContent li a"
-    check_interval_minutes: 30
+    check_interval_minutes: 15
 
   - name: RRB Bengaluru
+    label: Bengaluru
     url: https://rrb.indianrailways.gov.in/bengaluru
     selector: "#nav-tabContent li a"
-    check_interval_minutes: 30
+    check_interval_minutes: 15
 
   - name: RRB Bhopal
+    label: Bhopal
     url: https://rrb.indianrailways.gov.in/bhopal
     selector: "#nav-tabContent li a"
-    check_interval_minutes: 30
+    check_interval_minutes: 15
 
   - name: RRB Bhubaneswar
+    label: Bhubaneswar
     url: https://rrb.indianrailways.gov.in/bhubaneswar
     selector: "#nav-tabContent li a"
-    check_interval_minutes: 30
+    check_interval_minutes: 15
 
   - name: RRB Bilaspur
+    label: Bilaspur
     url: https://rrb.indianrailways.gov.in/bilaspur
     selector: "#nav-tabContent li a"
-    check_interval_minutes: 30
+    check_interval_minutes: 15
 
   - name: RRB Chandigarh
+    label: Chandigarh
     url: https://rrb.indianrailways.gov.in/chandigarh
     selector: "#nav-tabContent li a"
-    check_interval_minutes: 30
+    check_interval_minutes: 15
 
   - name: RRB Chennai
+    label: Chennai
     url: https://rrb.indianrailways.gov.in/chennai
     selector: "#nav-tabContent li a"
-    check_interval_minutes: 30
+    check_interval_minutes: 15
 
   - name: RRB Gorakhpur
+    label: Gorakhpur
     url: https://rrb.indianrailways.gov.in/gorakhpur
     selector: "#nav-tabContent li a"
-    check_interval_minutes: 30
+    check_interval_minutes: 15
 
   - name: RRB Guwahati
+    label: Guwahati
     url: https://rrb.indianrailways.gov.in/guwahati
     selector: "#nav-tabContent li a"
-    check_interval_minutes: 30
+    check_interval_minutes: 15
 
   - name: RRB Jammu
+    label: Jammu
     url: https://rrb.indianrailways.gov.in/jammu
     selector: "#nav-tabContent li a"
-    check_interval_minutes: 30
+    check_interval_minutes: 15
 
   - name: RRB Kolkata
+    label: Kolkata
     url: https://rrb.indianrailways.gov.in/kolkata
     selector: "#nav-tabContent li a"
-    check_interval_minutes: 30
+    check_interval_minutes: 15
 
   - name: RRB Malda
+    label: Malda
     url: https://rrb.indianrailways.gov.in/malda
     selector: "#nav-tabContent li a"
-    check_interval_minutes: 30
+    check_interval_minutes: 15
 
   - name: RRB Mumbai
+    label: Mumbai
     url: https://rrb.indianrailways.gov.in/mumbai
     selector: "#nav-tabContent li a"
-    check_interval_minutes: 30
+    check_interval_minutes: 15
 
   - name: RRB Muzaffarpur
+    label: Muzaffarpur
     url: https://rrb.indianrailways.gov.in/muzaffarpur
     selector: "#nav-tabContent li a"
-    check_interval_minutes: 30
+    check_interval_minutes: 15
 
   - name: RRB Patna
+    label: Patna
     url: https://rrb.indianrailways.gov.in/patna
     selector: "#nav-tabContent li a"
-    check_interval_minutes: 30
+    check_interval_minutes: 15
 
   - name: RRB Prayagraj
+    label: Prayagraj
     url: https://rrb.indianrailways.gov.in/prayagraj
     selector: "#nav-tabContent li a"
-    check_interval_minutes: 30
+    check_interval_minutes: 15
 
   - name: RRB Ranchi
+    label: Ranchi
     url: https://rrb.indianrailways.gov.in/ranchi
     selector: "#nav-tabContent li a"
-    check_interval_minutes: 30
+    check_interval_minutes: 15
 
   - name: RRB Secunderabad
+    label: Secunderabad
     url: https://rrb.indianrailways.gov.in/secunderabad
     selector: "#nav-tabContent li a"
-    check_interval_minutes: 30
+    check_interval_minutes: 15
 
   - name: RRB Siliguri
+    label: Siliguri
     url: https://rrb.indianrailways.gov.in/siliguri
     selector: "#nav-tabContent li a"
-    check_interval_minutes: 30
+    check_interval_minutes: 15
 
   - name: RRB Thiruvananthapuram
+    label: Thiruvananthapuram
     url: https://rrb.indianrailways.gov.in/thiruvananthapuram
     selector: "#nav-tabContent li a"
-    check_interval_minutes: 30
+    check_interval_minutes: 15

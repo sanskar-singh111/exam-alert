@@ -1,40 +1,173 @@
 # exam-alert
 
-Watches Indian government exam websites and reports **new** notices (results,
-answer keys, admit cards, notifications). This is Phase 1: scraping and
-de-duplication only. New notices are printed to the console. Telegram comes next.
+Watches Indian government exam websites and sends a **Telegram** message when a
+new notice appears (results, answer keys, admit cards, notifications).
 
 Sources currently configured: all 21 RRB regional pages on the unified portal
 `https://rrb.indianrailways.gov.in/<region>`. The old standalone RRB domains now
 only redirect there or are offline.
 
-## Setup (Windows, Python 3.11+)
+## 1. Setup (Windows, Python 3.11+)
 
 ```bat
-cd path\to\exam-alert
+cd "C:\path\to\Exam Alert"
 py -3.11 -m venv venv
 venv\Scripts\activate
 pip install -r requirements.txt
 ```
 
-macOS/Linux: `python3.11 -m venv venv && source venv/bin/activate && pip install -r requirements.txt`
+macOS/Linux:
 
-## Run
+```bash
+cd "/path/to/Exam Alert"
+python3.11 -m venv venv
+source venv/bin/activate
+pip install -r requirements.txt
+```
+
+## 2. Telegram setup
+
+1. Copy `.env.example` to `.env` (git ignores `.env`, so it stays private).
+2. Open `.env` and paste your bot token from @BotFather after `TELEGRAM_BOT_TOKEN=`.
+   Never share the token or commit it.
+3. In Telegram, send any message (e.g. "hi") to your bot.
+4. Run the helper. It prints your chat ID and, with `--save`, writes it into `.env`:
+
+   ```bat
+   python scripts/get_chat_id.py --save
+   ```
+
+   Telegram only keeps unread bot messages for 24 hours. If it says "No messages
+   found", send the bot another message and run it again.
+
+## 3. Run
 
 ```bat
-python -m exam_alert --once          :: check every source that is due, then exit
-python -m exam_alert --once --force  :: check every source now, ignoring intervals
-python -m exam_alert                 :: keep running; checks each source on its interval
+python -m exam_alert                   :: run continuously (Ctrl+C to stop)
+python -m exam_alert --once            :: check sources that are due, send alerts, exit
+python -m exam_alert --once --force    :: check every source now, ignoring intervals
+python -m exam_alert --console         :: print alerts here instead of sending to Telegram
 ```
 
 - **First run** records everything currently on each page as "seen" without
-  reporting it (the baseline), so you don't get hundreds of fake "new" notices.
-- After that, only notices that weren't there before are printed as `[NEW]`.
-- Each source is checked at most once per `check_interval_minutes` (never under 5).
-  This interval is remembered between runs, so you can safely run `--once` from
-  Windows Task Scheduler every few minutes.
+  alerting (the baseline), so you don't get hundreds of old notices.
+- Only one copy can run at a time. A second copy exits with code 3, because two
+  copies could send the same alert twice.
 
-## Test
+## 4. How alerts work
+
+- **One notice = one alert.** National notices appear on all 21 regional pages,
+  each with its own link. Notices with the same title (ignoring case and
+  spacing) are combined into one message line listing where they appeared:
+  `Appeared on: Chandigarh, Mumbai, Patna +18 more` (or `All 21 regions`).
+  The database still keeps one row per region.
+- **Each alert shows:** title, category (the tab it was under: Pre-exam / Exam /
+  Post-exam), a direct link, the regions, and when it was found (IST).
+- **Timing.** The 21 regions are on one server, so they are checked one at a
+  time, about every 43 seconds, each region once every 15 minutes (never a burst
+  of requests, and at least 2 seconds between requests to the same server).
+  A new notice is held until every region has been checked once since it was
+  first seen, so the region list is complete. Expect an alert about 15 to 30
+  minutes after RRB posts something.
+- **Batching.** Everything ready in one check cycle goes into as few messages as
+  possible, each under Telegram's 4,096-character limit, at most about one
+  message per second.
+- **Delivery safety.** A notice is marked as alerted only after Telegram confirms
+  the message. If sending fails (no internet, Telegram down), it stays pending
+  and is retried every minute until it goes through. Once confirmed, it is never
+  sent again.
+- **Health.** If a source fails 5 checks in a row you get **one** warning, and
+  **one** "working again" message when it recovers, not a message every cycle.
+- **Daily heartbeat** at 9:00 AM IST: checks run, failures, and notices found in
+  the last 24 hours, so you know it's still alive.
+
+## 5. Run in the background on a Mac (launchd)
+
+Install (starts now, starts again at every login, restarts automatically if it crashes):
+
+```bash
+cd "/Users/sanskarsingh/Code/Exam Alert"
+"venv/bin/python" scripts/mac_agent.py install
+```
+
+Other commands:
+
+```bash
+"venv/bin/python" scripts/mac_agent.py status      # is it running?
+"venv/bin/python" scripts/mac_agent.py uninstall   # stop it and remove it
+"venv/bin/python" scripts/mac_agent.py show        # print the plist without installing
+```
+
+The plist is written to `~/Library/LaunchAgents/com.examalert.monitor.plist`.
+Logs: `logs/app.log` (everything) and `logs/launchd.err.log` (warnings and crashes).
+
+**Important: it does not run while the Mac is asleep.** Closing the lid or
+letting the Mac go to sleep pauses it completely, so no checks and no alerts
+until the Mac wakes up. It also only runs while you are logged in. It resumes
+on its own after wake. To reduce sleeping while plugged in: System Settings →
+Battery (or Energy) → turn on "Prevent automatic sleeping when the display is
+off". A closed lid still sleeps. For 24/7 use, run it on the Windows PC.
+
+## 6. Run 24/7 on Windows (Task Scheduler)
+
+`run.bat` starts the app and restarts it 60 seconds after any crash. Task
+Scheduler starts `run.bat` when the PC boots, even before you log in.
+
+1. Do the setup steps in sections 1 and 2 on the PC (venv, `.env`, chat ID).
+   Test once: `python -m exam_alert --once`.
+2. Open **Task Scheduler** (Start menu → type "Task Scheduler").
+3. Right panel: **Create Task…** (not "Create Basic Task").
+4. **General** tab:
+   - Name: `exam-alert`
+   - Select **Run whether user is logged on or not**
+   - Configure for: Windows 10 / Windows 11
+5. **Triggers** tab → **New…**
+   - Begin the task: **At startup**
+   - Check **Delay task for: 1 minute** (lets the network come up)
+   - OK
+6. **Actions** tab → **New…**
+   - Action: **Start a program**
+   - Program/script: the full path to run.bat **in quotes**, for example
+     `"C:\Users\YOU\Code\Exam Alert\run.bat"`
+   - Start in: the project folder **without quotes**, for example
+     `C:\Users\YOU\Code\Exam Alert`
+   - OK
+7. **Conditions** tab:
+   - Uncheck **Start the task only if the computer is on AC power**
+   - Uncheck **Stop if the computer switches to battery power**
+8. **Settings** tab:
+   - Check **Allow task to be run on demand**
+   - Check **If the task fails, restart every: 1 minute**, **Attempt to restart up to: 999 times**
+   - **Uncheck** "Stop the task if it runs longer than: 3 days"
+   - If the task is already running: **Do not start a new instance**
+9. Click OK and enter your Windows password when asked.
+10. Right-click the task → **Run** to start it now. Check `logs\app.log` after a
+    minute. To stop it: right-click → **End**.
+
+Output from the app also goes to `logs\service.out.log`.
+
+### Windows power and sleep settings (required for 24/7)
+
+A sleeping PC can't check anything. Change these:
+
+- Settings → System → **Power & battery** (Windows 11) or **Power & sleep**
+  (Windows 10) → **When plugged in, put my device to sleep after: Never**.
+  Turning the screen off is fine.
+- Or run in an **administrator** Command Prompt:
+
+  ```bat
+  powercfg /change standby-timeout-ac 0
+  powercfg /change hibernate-timeout-ac 0
+  ```
+
+- Laptop only: Control Panel → Power Options → **Choose what closing the lid
+  does** → When plugged in: **Do nothing**.
+- Windows Update may restart the PC. That's fine: the task starts again at boot
+  without anyone logging in.
+- Optional: in the BIOS/UEFI, enable "Restore on AC power loss" (or similar) so
+  the PC turns back on after a power cut.
+
+## 7. Test
 
 ```bat
 python -m pytest -q
@@ -45,7 +178,8 @@ python -m pytest -q
 Add an entry to `sources.yaml`:
 
 ```yaml
-  - name: Some Board
+  - name: Some Board          # unique; stored in the database, don't rename later
+    label: Some Board         # short name shown in alerts
     url: https://example.gov.in/notices
     selector: "ul.latest-news li"   # one element per notice
     check_interval_minutes: 30
@@ -55,18 +189,24 @@ Open the page in a browser, right-click a notice, choose **Inspect**, and pick a
 selector that matches every notice row. If a site can't be handled by a
 selector, write a custom adapter (see `exam_alert/adapters/__init__.py`).
 
-## Files it writes
+## Files it writes (all ignored by git)
 
-- `data/notices.db`: SQLite database of seen notices (delete it to start over)
-- `logs/app.log`: detailed log, rotated at 1 MB, last 5 files kept
+- `.env`: your bot token and chat ID
+- `data/notices.db`: SQLite database of seen notices, alert status, check
+  history, and queued health messages. Delete it to start over (the next run
+  makes a new baseline).
+- `data/notices.lock`: stops two copies running at once
+- `logs/app.log`: detailed log, rotated at 1 MB, last 5 files kept. The bot
+  token is always replaced with `***`.
 
 ## Known limitations
 
-- National recruitment notices appear on all 21 RRB regional pages, each with a
-  region-specific link, so each one counts as a separate notice. Once Telegram is
-  added, either keep only the regions you care about (`enabled: false` on the
-  others) or group alerts by title.
-- RRB titles include the date the notice was updated, e.g.
-  `(07/2026) Exam Results (16-11-2026)`. If RRB adds a new document to an
-  existing notice and updates that date, it is reported as new, which is
-  usually what you want.
+- Alerts arrive about 15 to 30 minutes after RRB posts, because of the 15-minute
+  interval plus waiting for every region to be checked.
+- If the app is killed in the split second after Telegram accepted a message but
+  before the database recorded it, or if Telegram delivers a message but the
+  reply times out, that message is sent again on the next try. Telegram has no
+  way to prevent this, so the app chooses a rare duplicate over a lost alert.
+- RRB titles include the date the notice was last updated, e.g.
+  `(07/2026) Exam Results (16-11-2026)`. If RRB adds a document to an existing
+  notice and changes that date, it is alerted as new, which is usually what you want.

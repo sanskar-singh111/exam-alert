@@ -1,0 +1,224 @@
+"""Health warnings, heartbeat, Telegram client, secrets, scheduler, lock, migration."""
+
+import logging
+import sqlite3
+from datetime import timedelta
+
+import pytest
+import requests
+
+from exam_alert.alerts import dispatch
+from exam_alert.config import SourceConfig
+from exam_alert.engine import FAILURE_ALERT_THRESHOLD, check_source
+from exam_alert.fetcher import FetchError
+from exam_alert.lock import SingleInstance
+from exam_alert.logging_setup import redact_secret, setup_logging
+from exam_alert.models import utc_now
+from exam_alert.scheduler import heartbeat_text, plan_start_times
+from exam_alert.storage import NoticeStore
+from exam_alert.telegram import TelegramCredentials, TelegramNotifier, load_credentials, redact
+
+from .conftest import FakeFetcher
+from .test_alerts import SOURCES, FakeNotifier
+
+TOKEN = "123456789:AAEfakeTOKENfakeTOKENfakeTOKENfake123"
+PAGE = b'<ul><li><a href="/a.pdf">Result</a></li></ul>'
+
+
+# --- health ---------------------------------------------------------------
+
+@pytest.fixture
+def one_source():
+    return SourceConfig(name="Site", label="Site", url="https://a.gov.in/", selector="li a")
+
+
+def test_one_warning_after_five_failures_and_one_recovery_message(tmp_path, one_source):
+    store = NoticeStore(tmp_path / "n.db")
+    fetcher = FakeFetcher({one_source.url: FetchError("HTTP 503")})
+    notifier = FakeNotifier()
+
+    for i in range(FAILURE_ALERT_THRESHOLD - 1):
+        check_source(one_source, store, fetcher)
+    assert store.pending_outbox() == []
+
+    for i in range(4):                       # 5th..8th failure
+        check_source(one_source, store, fetcher)
+        dispatch(store, notifier, [one_source])
+    warnings = [m for m in notifier.sent if "is failing" in m]
+    assert len(warnings) == 1
+    assert "5 checks in a row" in warnings[0] and "HTTP 503" in warnings[0]
+
+    fetcher.pages[one_source.url] = PAGE
+    for _ in range(3):
+        check_source(one_source, store, fetcher)
+        dispatch(store, notifier, [one_source])
+    recovered = [m for m in notifier.sent if "working again" in m]
+    assert len(recovered) == 1 and "8 failed checks" in recovered[0]
+    assert len(notifier.sent) == 2
+
+
+def test_recovering_before_the_warning_is_sent_sends_nothing(tmp_path, one_source):
+    store = NoticeStore(tmp_path / "n.db")
+    fetcher = FakeFetcher({one_source.url: FetchError("timeout")})
+    for _ in range(FAILURE_ALERT_THRESHOLD):
+        check_source(one_source, store, fetcher)
+    fetcher.pages[one_source.url] = PAGE
+    check_source(one_source, store, fetcher)
+    assert store.pending_outbox() == []
+
+
+def test_heartbeat_reports_checks_and_failures(tmp_path):
+    store = NoticeStore(tmp_path / "n.db")
+    for s in SOURCES:
+        store.record_check(s.name, ok=True)
+    store.record_check("RRB Patna", ok=False, error="HTTP 503")
+    text = heartbeat_text(store, SOURCES, utc_now())
+    assert "22 checks (1 failed)" in text
+    assert "Currently failing: Patna" in text
+
+
+# --- Telegram client ------------------------------------------------------
+
+class _Resp:
+    def __init__(self, data, status=200):
+        self._data, self.status_code = data, status
+
+    def json(self):
+        return self._data
+
+
+class _Session:
+    def __init__(self, outcomes):
+        self.outcomes, self.payloads = list(outcomes), []
+
+    def post(self, url, json, timeout):
+        self.payloads.append(json)
+        out = self.outcomes.pop(0)
+        if isinstance(out, Exception):
+            raise out
+        return out
+
+
+def make_bot(outcomes, sleeps=None):
+    session = _Session(outcomes)
+    bot = TelegramNotifier(TelegramCredentials(TOKEN, "42"), session=session,
+                           sleep=(sleeps.append if sleeps is not None else lambda s: None))
+    return bot, session
+
+
+def test_send_success_returns_message_id_and_disables_previews():
+    bot, session = make_bot([_Resp({"ok": True, "result": {"message_id": 7}})])
+    result = bot.send("<b>hi</b>")
+    assert result.ok and result.message_id == 7
+    assert session.payloads[0]["parse_mode"] == "HTML"
+    assert session.payloads[0]["link_preview_options"] == {"is_disabled": True}
+
+
+def test_rate_limit_waits_retry_after_then_resends():
+    sleeps = []
+    bot, _ = make_bot([_Resp({"ok": False, "error_code": 429, "description": "Too Many Requests",
+                              "parameters": {"retry_after": 3}}, 429),
+                       _Resp({"ok": True, "result": {"message_id": 8}})], sleeps)
+    assert bot.send("x").ok
+    assert 3 in sleeps
+
+
+def test_formatting_rejection_falls_back_to_plain_text():
+    bot, session = make_bot([_Resp({"ok": False, "error_code": 400, "description": "can't parse entities"}, 400),
+                             _Resp({"ok": True, "result": {"message_id": 9}})])
+    assert bot.send('<b>A</b> <a href="https://x.gov.in/a?b=1&amp;c=2">Open</a>').ok
+    plain = session.payloads[1]
+    assert "parse_mode" not in plain and plain["text"] == "A Open: https://x.gov.in/a?b=1&c=2"
+
+
+def test_network_errors_never_contain_the_token():
+    err = requests.exceptions.ConnectionError(f"Max retries exceeded with url: /bot{TOKEN}/sendMessage")
+    bot, _ = make_bot([err])
+    result = bot.send("x")
+    assert not result.ok and TOKEN not in result.error and "***" in result.error
+    assert TOKEN not in repr(bot)
+    assert redact(f"see https://api.telegram.org/bot{TOKEN}/getMe", None).count("***") == 1
+
+
+def test_token_is_redacted_from_log_files(tmp_path):
+    setup_logging(tmp_path, quiet=True)
+    redact_secret(TOKEN)
+    logging.getLogger("x").error("failed calling https://api.telegram.org/bot%s/sendMessage", TOKEN)
+    try:
+        raise RuntimeError(f"boom {TOKEN}")
+    except RuntimeError:
+        logging.getLogger("x").exception("crash")
+    for h in logging.getLogger().handlers:
+        h.flush()
+    text = (tmp_path / "app.log").read_text(encoding="utf-8")
+    assert TOKEN not in text and text.count("***") >= 2
+    for h in list(logging.getLogger().handlers):
+        logging.getLogger().removeHandler(h)
+        h.close()
+
+
+def test_credentials_come_from_env_file(tmp_path, monkeypatch):
+    monkeypatch.delenv("TELEGRAM_BOT_TOKEN", raising=False)
+    monkeypatch.delenv("TELEGRAM_CHAT_ID", raising=False)
+    env = tmp_path / ".env"
+    env.write_text("TELEGRAM_BOT_TOKEN=paste-your-bot-token-here\nTELEGRAM_CHAT_ID=\n")
+    assert load_credentials(env) is None          # placeholders don't count
+    monkeypatch.delenv("TELEGRAM_BOT_TOKEN", raising=False)
+    monkeypatch.delenv("TELEGRAM_CHAT_ID", raising=False)
+    env.write_text(f"TELEGRAM_BOT_TOKEN={TOKEN}\nTELEGRAM_CHAT_ID=42\n")
+    creds = load_credentials(env)
+    assert creds.token == TOKEN and creds.chat_id == "42"
+
+
+# --- scheduler staggering -------------------------------------------------
+
+def test_21_sources_are_spread_across_the_15_minute_interval():
+    now = utc_now()
+    starts = sorted(plan_start_times(SOURCES, {}, now).values())
+    gaps = [(b - a).total_seconds() for a, b in zip(starts, starts[1:])]
+    assert len(starts) == 21
+    assert min(gaps) == pytest.approx(900 / 21, abs=0.01)     # ~43 s apart, no burst
+    assert starts[-1] - now < timedelta(minutes=15)
+
+
+def test_recently_checked_source_waits_out_its_interval():
+    now = utc_now()
+    last = {"RRB Mumbai": now - timedelta(minutes=5)}
+    starts = plan_start_times(SOURCES, last, now)
+    assert starts["RRB Mumbai"] >= now + timedelta(minutes=10)
+
+
+# --- single instance + migration ------------------------------------------
+
+def test_only_one_instance_can_hold_the_lock(tmp_path):
+    a, b = SingleInstance(tmp_path / "x.lock"), SingleInstance(tmp_path / "x.lock")
+    assert a.acquire()
+    assert not b.acquire()
+    a.release()
+    assert b.acquire()
+    b.release()
+
+
+def test_phase1_database_is_upgraded_in_place(tmp_path):
+    db = tmp_path / "old.db"
+    conn = sqlite3.connect(db)
+    conn.executescript("""
+        CREATE TABLE notices (id INTEGER PRIMARY KEY AUTOINCREMENT, hash TEXT NOT NULL UNIQUE,
+            source TEXT NOT NULL, title TEXT NOT NULL, url TEXT NOT NULL, seen_at TEXT NOT NULL,
+            is_baseline INTEGER NOT NULL DEFAULT 0);
+        CREATE TABLE sources (name TEXT PRIMARY KEY, baseline_done INTEGER NOT NULL DEFAULT 0,
+            last_checked_at TEXT, last_status TEXT, last_error TEXT);
+        INSERT INTO notices (hash, source, title, url, seen_at, is_baseline)
+            VALUES ('h1', 'RRB Mumbai', '  (07/2026) Exam Results ', 'https://x/1', '2026-11-23T00:00:00+00:00', 1);
+        INSERT INTO sources (name, baseline_done) VALUES ('RRB Mumbai', 1);
+    """)
+    conn.commit()
+    conn.close()
+
+    with NoticeStore(db) as store:
+        row = store.conn.execute("SELECT status, group_key FROM notices").fetchone()
+        assert row["status"] == "baseline" and row["group_key"] == "(07/2026) exam results"
+        assert store.is_baselined("RRB Mumbai")
+        assert store.conn.execute("PRAGMA user_version").fetchone()[0] == 2
+    with NoticeStore(db) as store:            # opening again is a no-op
+        assert store.count() == 1
