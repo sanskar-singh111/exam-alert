@@ -1,0 +1,96 @@
+"""Load and validate sources.yaml."""
+
+from __future__ import annotations
+
+import logging
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
+
+import yaml
+
+log = logging.getLogger(__name__)
+
+MIN_INTERVAL_MINUTES = 5
+DEFAULT_INTERVAL_MINUTES = 30
+
+
+class ConfigError(ValueError):
+    pass
+
+
+@dataclass(frozen=True)
+class SourceConfig:
+    name: str
+    url: str
+    selector: str
+    check_interval_minutes: int = DEFAULT_INTERVAL_MINUTES
+    adapter: str = "html_list"
+    enabled: bool = True
+    # Anything else in the YAML entry, for custom adapters.
+    options: dict[str, Any] = field(default_factory=dict)
+
+
+_KNOWN_KEYS = {"name", "url", "selector", "check_interval_minutes", "adapter", "enabled"}
+
+
+def load_sources(path: Path) -> list[SourceConfig]:
+    """Return the enabled sources from a YAML file.
+
+    Top-level `defaults:` are merged into every entry under `sources:`.
+    Intervals below 5 minutes are raised to 5 (polite scraping).
+    """
+    path = Path(path)
+    try:
+        raw = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
+    except FileNotFoundError as exc:
+        raise ConfigError(f"config file not found: {path}") from exc
+    except yaml.YAMLError as exc:
+        raise ConfigError(f"invalid YAML in {path}: {exc}") from exc
+
+    defaults = raw.get("defaults") or {}
+    entries = raw.get("sources")
+    if not isinstance(entries, list) or not entries:
+        raise ConfigError(f"{path}: 'sources' must be a non-empty list")
+
+    sources: list[SourceConfig] = []
+    seen_names: set[str] = set()
+    for i, entry in enumerate(entries, 1):
+        if not isinstance(entry, dict):
+            raise ConfigError(f"source #{i} must be a mapping")
+        merged = {**defaults, **entry}
+        for key in ("name", "url", "selector"):
+            if not str(merged.get(key) or "").strip():
+                raise ConfigError(f"source #{i} is missing '{key}'")
+        name = str(merged["name"]).strip()
+        if name in seen_names:
+            raise ConfigError(f"duplicate source name: {name!r}")
+        seen_names.add(name)
+
+        url = str(merged["url"]).strip()
+        if not url.startswith(("http://", "https://")):
+            raise ConfigError(f"{name}: url must start with http:// or https://")
+
+        try:
+            interval = int(merged.get("check_interval_minutes", DEFAULT_INTERVAL_MINUTES))
+        except (TypeError, ValueError) as exc:
+            raise ConfigError(f"{name}: check_interval_minutes must be a number") from exc
+        if interval < MIN_INTERVAL_MINUTES:
+            log.warning("%s: check_interval_minutes=%d is below the %d-minute minimum; using %d",
+                        name, interval, MIN_INTERVAL_MINUTES, MIN_INTERVAL_MINUTES)
+            interval = MIN_INTERVAL_MINUTES
+
+        src = SourceConfig(
+            name=name,
+            url=url,
+            selector=str(merged["selector"]).strip(),
+            check_interval_minutes=interval,
+            adapter=str(merged.get("adapter", "html_list")),
+            enabled=bool(merged.get("enabled", True)),
+            options={k: v for k, v in merged.items() if k not in _KNOWN_KEYS},
+        )
+        if src.enabled:
+            sources.append(src)
+        else:
+            log.info("%s is disabled in config; skipping", name)
+    return sources

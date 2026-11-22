@@ -1,0 +1,15 @@
+# Secrets
+.env
+
+# Runtime data
+data/
+logs/
+
+# Virtual environment
+venv/
+.venv/
+
+# Python caches
+__pycache__/
+*.pyc
+.pytest_cache/

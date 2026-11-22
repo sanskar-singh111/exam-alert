@@ -1,0 +1,66 @@
+"""The Notice record and the normalisation rules used for de-duplication."""
+
+from __future__ import annotations
+
+import hashlib
+import re
+import unicodedata
+from dataclasses import dataclass, field
+from datetime import datetime, timezone
+from urllib.parse import parse_qsl, quote, unquote, urlencode, urlsplit, urlunsplit
+
+_WHITESPACE = re.compile(r"\s+")
+
+
+def utc_now() -> datetime:
+    return datetime.now(timezone.utc)
+
+
+def normalize_title(title: str) -> str:
+    """Make a title stable across cosmetic re-renders.
+
+    - NFKC folds look-alike Unicode forms (works for Hindi/Devanagari too).
+    - Zero-width characters and non-breaking spaces are dropped/collapsed.
+    - Whitespace is collapsed and the text is case-folded.
+    """
+    text = unicodedata.normalize("NFKC", title or "")
+    text = text.replace("​", "").replace("﻿", "")
+    text = _WHITESPACE.sub(" ", text).strip()
+    return text.casefold()
+
+
+def normalize_url(url: str) -> str:
+    """Make a URL stable across cosmetic re-renders.
+
+    Lower-cases scheme and host, drops the #fragment and default ports,
+    sorts query parameters and percent-encodes consistently, so
+    ``?b=2&a=1 `` and ``?a=1&b=2`` (or a space vs ``%20``) hash the same.
+    """
+    parts = urlsplit((url or "").strip())
+    scheme = parts.scheme.lower()
+    host = (parts.hostname or "").lower()
+    port = parts.port
+    if port and not ((scheme == "http" and port == 80) or (scheme == "https" and port == 443)):
+        host = f"{host}:{port}"
+    path = quote(unquote(parts.path), safe="/:@!$&'()*+,;=-._~") or "/"
+    query_pairs = sorted(parse_qsl(parts.query, keep_blank_values=True))
+    query = urlencode(query_pairs, quote_via=quote, safe="/:@!$'()*+,;-._~")
+    return urlunsplit((scheme, host, path, query, ""))
+
+
+def notice_hash(title: str, url: str) -> str:
+    """SHA-256 of normalised title + normalised URL. This is the dedup key."""
+    key = normalize_title(title) + "\n" + normalize_url(url)
+    return hashlib.sha256(key.encode("utf-8")).hexdigest()
+
+
+@dataclass(frozen=True)
+class Notice:
+    title: str
+    url: str
+    source: str
+    seen_at: datetime = field(default_factory=utc_now)
+
+    @property
+    def hash(self) -> str:
+        return notice_hash(self.title, self.url)

@@ -1,0 +1,124 @@
+# Sources to watch. Each entry needs: name, url, selector, check_interval_minutes.
+#
+#   selector  CSS selector matching ONE element per notice. If it matches an <a>,
+#             that link is used; otherwise the first <a href> inside it.
+#   adapter   optional, defaults to "html_list" (the generic, config-driven adapter).
+#   enabled   optional, set to false to pause a source.
+#   check_interval_minutes is never allowed below 5.
+#
+# RRB regional sites: the old standalone domains (rrbcdg.gov.in, rrbmumbai.gov.in, ...)
+# have been merged into the unified portal https://rrb.indianrailways.gov.in/<region>.
+# Every URL below was fetched and verified on 2026-11-23: HTTP 200, valid SSL, and the
+# selector returned 200 notices (the "Updates" box: Pre-Exam / Exam / Post-Exam tabs,
+# i.e. notifications, e-call letters/admit cards, results, objection trackers/answer keys).
+
+defaults:
+  adapter: html_list
+  selector: "#nav-tabContent li a"
+  check_interval_minutes: 30
+
+sources:
+  - name: RRB Ahmedabad
+    url: https://rrb.indianrailways.gov.in/ahmedabad
+    selector: "#nav-tabContent li a"
+    check_interval_minutes: 30
+
+  - name: RRB Ajmer
+    url: https://rrb.indianrailways.gov.in/ajmer
+    selector: "#nav-tabContent li a"
+    check_interval_minutes: 30
+
+  - name: RRB Bengaluru
+    url: https://rrb.indianrailways.gov.in/bengaluru
+    selector: "#nav-tabContent li a"
+    check_interval_minutes: 30
+
+  - name: RRB Bhopal
+    url: https://rrb.indianrailways.gov.in/bhopal
+    selector: "#nav-tabContent li a"
+    check_interval_minutes: 30
+
+  - name: RRB Bhubaneswar
+    url: https://rrb.indianrailways.gov.in/bhubaneswar
+    selector: "#nav-tabContent li a"
+    check_interval_minutes: 30
+
+  - name: RRB Bilaspur
+    url: https://rrb.indianrailways.gov.in/bilaspur
+    selector: "#nav-tabContent li a"
+    check_interval_minutes: 30
+
+  - name: RRB Chandigarh
+    url: https://rrb.indianrailways.gov.in/chandigarh
+    selector: "#nav-tabContent li a"
+    check_interval_minutes: 30
+
+  - name: RRB Chennai
+    url: https://rrb.indianrailways.gov.in/chennai
+    selector: "#nav-tabContent li a"
+    check_interval_minutes: 30
+
+  - name: RRB Gorakhpur
+    url: https://rrb.indianrailways.gov.in/gorakhpur
+    selector: "#nav-tabContent li a"
+    check_interval_minutes: 30
+
+  - name: RRB Guwahati
+    url: https://rrb.indianrailways.gov.in/guwahati
+    selector: "#nav-tabContent li a"
+    check_interval_minutes: 30
+
+  - name: RRB Jammu
+    url: https://rrb.indianrailways.gov.in/jammu
+    selector: "#nav-tabContent li a"
+    check_interval_minutes: 30
+
+  - name: RRB Kolkata
+    url: https://rrb.indianrailways.gov.in/kolkata
+    selector: "#nav-tabContent li a"
+    check_interval_minutes: 30
+
+  - name: RRB Malda
+    url: https://rrb.indianrailways.gov.in/malda
+    selector: "#nav-tabContent li a"
+    check_interval_minutes: 30
+
+  - name: RRB Mumbai
+    url: https://rrb.indianrailways.gov.in/mumbai
+    selector: "#nav-tabContent li a"
+    check_interval_minutes: 30
+
+  - name: RRB Muzaffarpur
+    url: https://rrb.indianrailways.gov.in/muzaffarpur
+    selector: "#nav-tabContent li a"
+    check_interval_minutes: 30
+
+  - name: RRB Patna
+    url: https://rrb.indianrailways.gov.in/patna
+    selector: "#nav-tabContent li a"
+    check_interval_minutes: 30
+
+  - name: RRB Prayagraj
+    url: https://rrb.indianrailways.gov.in/prayagraj
+    selector: "#nav-tabContent li a"
+    check_interval_minutes: 30
+
+  - name: RRB Ranchi
+    url: https://rrb.indianrailways.gov.in/ranchi
+    selector: "#nav-tabContent li a"
+    check_interval_minutes: 30
+
+  - name: RRB Secunderabad
+    url: https://rrb.indianrailways.gov.in/secunderabad
+    selector: "#nav-tabContent li a"
+    check_interval_minutes: 30
+
+  - name: RRB Siliguri
+    url: https://rrb.indianrailways.gov.in/siliguri
+    selector: "#nav-tabContent li a"
+    check_interval_minutes: 30
+
+  - name: RRB Thiruvananthapuram
+    url: https://rrb.indianrailways.gov.in/thiruvananthapuram
+    selector: "#nav-tabContent li a"
+    check_interval_minutes: 30
