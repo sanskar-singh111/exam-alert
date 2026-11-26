@@ -8,8 +8,12 @@ Delivery rules:
 - When the same notice then shows up on more regions, the message already
   sent is EDITED to update its region list: at most one edit per message
   every EDIT_MIN_GAP, and no edits once EDIT_WINDOW has passed since it was
-  sent. Later regions are still recorded, just not shown. A failed edit is
-  logged and skipped; it never causes a second alert.
+  sent. A failed edit is logged and skipped; it never causes a second alert.
+- A region that shows the notice for the first time AFTER that window gets a
+  short separate alert of its own (later regions are then edited into that
+  one). A region already recorded for the notice never alerts again.
+- A line that reuses the link of an older line with an earlier date says
+  "Update: previous entry <date>".
 - A row is marked "sent" only after Telegram confirms the message that
   contained it. Failed sends stay pending and are retried next time.
 """
@@ -20,11 +24,11 @@ import html
 import json
 import logging
 from dataclasses import dataclass, field
-from datetime import datetime, timedelta
+from datetime import date, datetime, timedelta
 from zoneinfo import ZoneInfo
 
 from .config import SourceConfig
-from .models import utc_now
+from .models import title_date, utc_now
 from .storage import AlertMessage, NoticeStore, OutboxItem, StoredNotice
 from .telegram import MESSAGE_LIMIT, Notifier, utf16_len
 
@@ -50,6 +54,10 @@ class NoticeGroup:
     first_seen: datetime
     sources: list[str]       # source names, in config order
     row_ids: list[int] = field(default_factory=list)
+    first_source: str = ""   # region of the row whose link is shown
+    first_id: int = 0
+    first_alerted: datetime | None = None   # set = new region for a notice alerted earlier
+    previous_entry: date | None = None      # set = re-dated line reusing an older line's link
 
 
 def group_notices(rows: list[StoredNotice], source_order: list[str]) -> list[NoticeGroup]:
@@ -61,7 +69,7 @@ def group_notices(rows: list[StoredNotice], source_order: list[str]) -> list[Not
         if g is None:
             g = groups[r.group_key] = NoticeGroup(
                 key=r.group_key, title=r.title, category=r.category, url=r.url,
-                first_seen=r.seen_at, sources=[])
+                first_seen=r.seen_at, sources=[], first_source=r.source, first_id=r.id)
         if r.source not in g.sources:
             g.sources.append(r.source)
         if g.category is None and r.category:
@@ -70,6 +78,28 @@ def group_notices(rows: list[StoredNotice], source_order: list[str]) -> list[Not
     for g in groups.values():
         g.sources.sort(key=lambda s: rank.get(s, 1_000))
     return list(groups.values())
+
+
+def annotate_groups(store: NoticeStore, groups: list[NoticeGroup], before: datetime) -> None:
+    """Fill in `first_alerted` and `previous_entry` (both come from older rows in the DB)."""
+    if not groups:
+        return
+    earliest: dict[str, datetime] = {}
+    for r in store.recorded_rows(g.key for g in groups):
+        if r.status == "sent" and r.alerted_at and r.alerted_at < before:
+            if r.group_key not in earliest or r.alerted_at < earliest[r.group_key]:
+                earliest[r.group_key] = r.alerted_at
+    for g in groups:
+        g.first_alerted = earliest.get(g.key)
+        g.previous_entry = previous_entry_date(store, g)
+
+
+def previous_entry_date(store: NoticeStore, g: NoticeGroup) -> date | None:
+    """Most recent date of another line with the same link on the same page, if older than this one."""
+    own = title_date(g.title)
+    older = [d for t in store.other_titles_with_url(g.first_source, g.url, g.first_id)
+             if (d := title_date(t)) is not None and (own is None or d < own)]
+    return max(older, default=None)
 
 
 def cycle_complete(since: datetime, last_checked: dict[str, datetime | None],
@@ -99,8 +129,13 @@ def format_regions(labels: list[str], total_sources: int) -> str:
 def format_group(g: NoticeGroup, labels: dict[str, str], total_sources: int) -> str:
     title = g.title if len(g.title) <= MAX_TITLE_CHARS else g.title[:MAX_TITLE_CHARS - 1] + "…"
     lines = [f"📌 <b>{html.escape(title)}</b>"]
+    if g.first_alerted:
+        lines.append(f"➕ New region for a notice first alerted {fmt_ist(g.first_alerted)}")
     if g.category:
         lines.append(f"🗂 {html.escape(g.category)}")
+    if g.previous_entry:
+        d = g.previous_entry
+        lines.append(f"🔄 Update: previous entry {d.day} {d:%b %Y}")
     lines.append(f'🔗 <a href="{html.escape(g.url, quote=True)}">Open notice</a>')
     region_labels = [labels.get(s, s) for s in g.sources]
     lines.append(f"📍 Appeared on: {html.escape(format_regions(region_labels, total_sources))}")
@@ -129,6 +164,7 @@ class Block:
     notice_ids: list[int] = field(default_factory=list)
     outbox_ids: list[int] = field(default_factory=list)
     is_notice: bool = False
+    is_late: bool = False     # a new region for a notice alerted earlier
     group_key: str | None = None
     reserve: int = 0          # extra room to keep free for later edits of this block
 
@@ -162,7 +198,9 @@ def pack_messages(blocks: list[Block], limit: int = MESSAGE_LIMIT) -> list[Messa
     messages = []
     for i, chunk in enumerate(chunks, 1):
         notices = sum(b.is_notice for b in chunk)
-        if notices:
+        if notices and all(b.is_late for b in chunk):
+            header = f"🔔 <b>{notices} notice{'s' if notices != 1 else ''} on a new region</b>"
+        elif notices:
             header = f"🔔 <b>{notices} new notice{'s' if notices != 1 else ''}</b>"
         else:
             header = "ℹ️ <b>exam-alert</b>"
@@ -181,6 +219,7 @@ class DispatchReport:
     messages_sent: int = 0
     notices_alerted: int = 0
     merged: int = 0              # duplicates of already-alerted titles
+    late_regions: int = 0        # rows sent as a separate alert: new region after the edit window
     failed_messages: int = 0
     edits_made: int = 0          # region lists updated in messages already sent
     edits_failed: int = 0
@@ -199,20 +238,46 @@ def dispatch(store: NoticeStore, notifier: Notifier, sources: list[SourceConfig]
     last_checked = {s.name: store.last_checked(s.name) for s in sources}
 
     # 1. Rows whose title was already alerted (or baselined) are tracked, not re-sent.
-    #    If the alert is recent, step 4 adds their region to it by an edit.
-    pending = store.pending_notices()
-    known = store.known_group_keys(r.group_key for r in pending)
-    merged_ids = [r.id for r in pending if r.group_key in known]
-    if merged_ids:
-        store.set_status(merged_ids, "merged")
-        report.merged = len(merged_ids)
-        log.info("%d new row(s) match notices already alerted; tracked without a new alert", len(merged_ids))
-    pending = [r for r in pending if r.group_key not in known]
+    #    They are attached to the title's latest alert, so step 4 adds their region
+    #    to it by an edit while that alert is recent. A region seeing the title for
+    #    the first time after the latest alert's edit window gets its own alert.
+    all_pending = store.pending_notices()
+    known = store.known_group_keys(r.group_key for r in all_pending)
+    latest: dict[str, StoredNotice] = {}       # newest sent row per title
+    recorded: dict[str, set[str]] = {}         # regions already stored per title
+    for r in store.recorded_rows(known):
+        recorded.setdefault(r.group_key, set()).add(r.source)
+        if r.status == "sent" and r.alerted_at and (
+                r.group_key not in latest or r.alerted_at > latest[r.group_key].alerted_at):
+            latest[r.group_key] = r
+    pending: list[StoredNotice] = []
+    merge_into: dict[int | None, list[int]] = {}
+    for r in all_pending:
+        if r.group_key not in known:
+            pending.append(r)
+            continue
+        last = latest.get(r.group_key)
+        if last and now - last.alerted_at >= EDIT_WINDOW and r.source not in recorded[r.group_key]:
+            pending.append(r)
+            report.late_regions += 1
+        else:
+            merge_into.setdefault(last.message_id if last else None, []).append(r.id)
+    for message_id, ids in merge_into.items():
+        store.set_status(ids, "merged", message_id=message_id)
+        report.merged += len(ids)
+    if report.merged:
+        log.info("%d new row(s) match notices already alerted; tracked without a new alert", report.merged)
+    if report.late_regions:
+        log.info("%d row(s) are a new region for a notice alerted over %s ago; sending a separate alert",
+                 report.late_regions, EDIT_WINDOW)
 
-    # 2. New notices: send now, one block per title.
+    # 2. New notices (and late regions): send now, one block per title.
+    groups = group_notices(pending, order)
+    annotate_groups(store, groups, before=now)
     notice_blocks = [Block(format_group(g, labels, len(sources)), notice_ids=g.row_ids, is_notice=True,
-                           group_key=g.key, reserve=REGION_GROWTH_RESERVE)
-                     for g in group_notices(pending, order)]
+                           is_late=g.first_alerted is not None, group_key=g.key,
+                           reserve=REGION_GROWTH_RESERVE)
+                     for g in groups]
     connection_ok = _send_all(pack_messages(notice_blocks), store, notifier, report, now)
 
     # 3. Health / heartbeat messages, in their own messages so notice messages can be edited.
@@ -265,7 +330,9 @@ def _send_all(messages: list[Message], store: NoticeStore, notifier: Notifier,
 def render_alert(store: NoticeStore, msg: AlertMessage, labels: dict[str, str], order: list[str],
                  total_sources: int) -> str:
     """The text a sent alert message should have now, with every region seen so far."""
-    groups = {g.key: g for g in group_notices(store.rows_for_groups(msg.group_keys), order)}
+    found = group_notices(store.rows_for_message(msg.message_id, msg.group_keys), order)
+    annotate_groups(store, found, before=msg.sent_at)
+    groups = {g.key: g for g in found}
     blocks = [format_group(groups[k], labels, total_sources) for k in msg.group_keys if k in groups]
     return msg.header + "\n\n" + "\n\n".join(blocks)
 

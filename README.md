@@ -71,9 +71,19 @@ python -m exam_alert --console         :: print alerts here instead of sending t
 - **Region list updates.** When the same notice then shows up on more regions,
   the message you already got is **edited** to update "Appeared on" (no new
   message). At most one edit per message every 2 minutes, and no edits after
-  3 hours. Regions found after that are still recorded, just not shown. If an
-  edit fails (message deleted, too old, rate limit, no internet), it is logged
-  and skipped; it never causes a second alert.
+  3 hours. If an edit fails (message deleted, too old, rate limit, no
+  internet), it is logged and skipped; it never causes a second alert.
+- **New region after 3 hours.** If a region shows the notice for the first
+  time after that alert's 3 hours are over, you get a short separate alert:
+  "notice on a new region", with that region's own link and when the notice was
+  first alerted. Regions after that are edited into this new message for its
+  own 3 hours. A region that was already recorded for the notice (even with a
+  different link) never alerts again, and a restart never re-sends it.
+- **Updates.** RRB often adds a new line that reuses the link of an older line
+  with a newer date, e.g. `(06/2024) Document Verification (21-11-2026)` next to
+  the same link dated 15-11-2026. Such alerts get the line
+  `🔄 Update: previous entry 15 Nov 2026` (the most recent older date for that
+  link on that region's page), so you can tell an update from a brand-new notice.
 - **Batching.** Notices found in the same check go into as few messages as
   possible, each under Telegram's 4,096-character limit (with room left for the
   region list to grow), at most about one message per second. Health warnings
@@ -224,10 +234,15 @@ selector, write a custom adapter (see `exam_alert/adapters/__init__.py`).
   way to prevent this, so the app chooses a rare duplicate over a lost alert.
 - RRB titles include the date the notice was last updated, e.g.
   `(07/2026) Exam Results (16-11-2026)`. If RRB adds a document to an existing
-  notice and changes that date, it is alerted as new, which is usually what you want.
+  notice and changes that date, it is alerted (marked "Update: previous entry
+  ..."), which is usually what you want. The link goes to the page for that exam
+  and category, so the alert can't say what exactly changed.
 - Notices are grouped by exact title. Two regions posting their own update for
   the same exam on the same day (e.g. both "(05/2024) Document Verification
-  (23-11-2026)") count as one notice, so the second region only appears in the
-  first alert's region list (or not at all after 3 hours).
-- Alerts sent before the fast-alerts update can't be edited; later regions for
-  those are only recorded.
+  (23-11-2026)") within 3 hours count as one notice: the second region is added
+  to the first alert's region list, not sent separately.
+- A national notice that reaches some regions more than 3 hours after the first
+  alert (e.g. while the Mac slept) gives one extra "notice on a new region"
+  message for those regions.
+- Alerts sent before the fast-alerts update can't be edited; regions that appear
+  for them within 3 hours are only recorded.

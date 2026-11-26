@@ -6,7 +6,7 @@ import hashlib
 import re
 import unicodedata
 from dataclasses import dataclass, field
-from datetime import datetime, timezone
+from datetime import date, datetime, timezone
 from urllib.parse import parse_qsl, quote, unquote, urlencode, urlsplit, urlunsplit
 
 _WHITESPACE = re.compile(r"\s+")
@@ -46,6 +46,20 @@ def normalize_url(url: str) -> str:
     query_pairs = sorted(parse_qsl(parts.query, keep_blank_values=True))
     query = urlencode(query_pairs, quote_via=quote, safe="/:@!$'()*+,;-._~")
     return urlunsplit((scheme, host, path, query, ""))
+
+
+_TITLE_DATE = re.compile(r"\((\d{1,2})-(\d{1,2})-(\d{4})\)\s*$")
+
+
+def title_date(title: str) -> date | None:
+    """The date RRB puts at the end of a title, e.g. '... (16-11-2026)' -> 16 Nov 2026."""
+    m = _TITLE_DATE.search(title or "")
+    if not m:
+        return None
+    try:
+        return date(int(m.group(3)), int(m.group(2)), int(m.group(1)))
+    except ValueError:
+        return None
 
 
 def group_key(title: str) -> str:

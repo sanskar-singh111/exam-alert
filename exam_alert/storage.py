@@ -122,6 +122,8 @@ class StoredNotice:
     group_key: str
     seen_at: datetime
     status: str
+    message_id: int | None = None
+    alerted_at: datetime | None = None
 
 
 @dataclass
@@ -238,17 +240,29 @@ class NoticeStore:
                 "UPDATE notices SET status = ?, alerted_at = ?, message_id = ? WHERE id = ?",
                 [(status, when_s, message_id, i) for i in ids])
 
-    def rows_for_groups(self, keys: Iterable[str]) -> list[StoredNotice]:
-        """Every alerted or merged row with one of these titles (for re-rendering a message)."""
+    def _rows_with_keys(self, keys: Iterable[str], where: str, args: list) -> list[StoredNotice]:
         keys = list(set(keys))
         rows: list[StoredNotice] = []
         for i in range(0, len(keys), 500):
             chunk = keys[i:i + 500]
             marks = ",".join("?" * len(chunk))
             rows += [_stored(r) for r in self.conn.execute(
-                f"SELECT * FROM notices WHERE status IN ('sent', 'merged') AND group_key IN ({marks}) "
-                f"ORDER BY seen_at, id", chunk)]
+                f"SELECT * FROM notices WHERE group_key IN ({marks}) AND {where} ORDER BY seen_at, id",
+                chunk + args)]
         return rows
+
+    def rows_for_message(self, message_id: int, keys: Iterable[str]) -> list[StoredNotice]:
+        """The rows shown in one alert message: the ones it was sent for plus regions added by edits."""
+        return self._rows_with_keys(keys, "status IN ('sent', 'merged') AND message_id = ?", [message_id])
+
+    def recorded_rows(self, keys: Iterable[str]) -> list[StoredNotice]:
+        """Every row with one of these titles that is no longer pending (sent, merged, baseline...)."""
+        return self._rows_with_keys(keys, "status != 'pending'", [])
+
+    def other_titles_with_url(self, source: str, url: str, exclude_id: int) -> list[str]:
+        """Titles of other lines on the same page that use exactly this link."""
+        return [r[0] for r in self.conn.execute(
+            "SELECT title FROM notices WHERE source = ? AND url = ? AND id != ?", (source, url, exclude_id))]
 
     # --- Telegram messages that carry notices -----------------------------
 
@@ -403,4 +417,6 @@ class NoticeStore:
 def _stored(r: sqlite3.Row) -> StoredNotice:
     return StoredNotice(id=r["id"], source=r["source"], title=r["title"], url=r["url"],
                         category=r["category"], group_key=r["group_key"] or group_key(r["title"]),
-                        seen_at=datetime.fromisoformat(r["seen_at"]), status=r["status"])
+                        seen_at=datetime.fromisoformat(r["seen_at"]), status=r["status"],
+                        message_id=r["message_id"],
+                        alerted_at=datetime.fromisoformat(r["alerted_at"]) if r["alerted_at"] else None)

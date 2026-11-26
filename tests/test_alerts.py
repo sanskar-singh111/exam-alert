@@ -226,7 +226,20 @@ def test_pending_change_waits_for_the_gap_then_is_sent(store):
     assert report.edits_made == 1 and "Ahmedabad, Ajmer, Bengaluru" in notifier.edits[-1][1]
 
 
-def test_no_edits_after_three_hours_but_still_no_second_alert(store):
+def test_new_region_within_three_hours_is_an_edit(store):
+    now = utc_now()
+    store.add_new(national("CEN 07/2026 Result", regions=["Patna"], seen_at=now))
+    notifier = FakeNotifier()
+    dispatch(store, notifier, SOURCES, now=now)
+
+    t = now + timedelta(hours=2, minutes=59)
+    store.add_new(national("CEN 07/2026 Result", regions=["Ranchi"], seen_at=t))
+    report = dispatch(store, notifier, SOURCES, now=t)
+    assert len(notifier.sent) == 1 and report.late_regions == 0
+    assert report.edits_made == 1 and "Patna, Ranchi" in notifier.edits[0][1]
+
+
+def test_new_region_after_three_hours_gets_a_short_separate_alert(store):
     now = utc_now()
     store.add_new(national("CEN 07/2026 Result", regions=["Patna"], seen_at=now))
     notifier = FakeNotifier()
@@ -235,13 +248,124 @@ def test_no_edits_after_three_hours_but_still_no_second_alert(store):
     later = now + timedelta(hours=3, minutes=1)
     store.add_new(national("CEN 07/2026 Result", regions=["Ranchi"], seen_at=later))
     report = dispatch(store, notifier, SOURCES, now=later)
-    assert notifier.edits == [] and len(notifier.sent) == 1
-    assert report.merged == 1 and store.count(status="merged") == 1
+    assert notifier.edits == [] and len(notifier.sent) == 2
+    assert report.late_regions == 1 and report.merged == 0
+    late = notifier.sent[1]
+    assert late.startswith("🔔 <b>1 notice on a new region</b>")
+    assert "➕ New region for a notice first alerted" in late
+    assert "📍 Appeared on: Ranchi" in late and "Patna" not in late
+    assert "loc=ranchi" in late                       # that region's own link
+    assert store.count(status="sent") == 2
 
-    # Just inside the window, an edit is still made.
-    inside_window = now + timedelta(hours=2, minutes=59)
-    report = dispatch(store, notifier, SOURCES, now=inside_window)
-    assert report.edits_made == 1 and "Patna, Ranchi" in notifier.edits[0][1]
+    # More regions within 3 h of the late alert are edited into IT, not the original.
+    t = later + timedelta(minutes=5)
+    store.add_new(national("CEN 07/2026 Result", regions=["Secunderabad"], seen_at=t))
+    report = dispatch(store, notifier, SOURCES, now=t)
+    assert len(notifier.sent) == 2 and report.edits_made == 1
+    message_id, text = notifier.edits[0]
+    assert message_id == 102
+    assert "Appeared on: Ranchi, Secunderabad" in text and "first alerted" in text
+
+
+def test_region_already_recorded_never_alerts_again(store):
+    now = utc_now()
+    store.add_new(national("CEN 07/2026 Result", regions=["Patna"], seen_at=now))
+    notifier = FakeNotifier()
+    dispatch(store, notifier, SOURCES, now=now)
+    store.add_new(national("CEN 07/2026 Result", regions=["Ranchi"], seen_at=now))   # edited in
+    dispatch(store, notifier, SOURCES, now=now + timedelta(minutes=1))
+    assert len(notifier.edits) == 1
+
+    # Hours later both regions list the same title again with a different link.
+    later = now + timedelta(hours=5)
+    for region in ["Patna", "Ranchi"]:
+        store.add_new([Notice("CEN 07/2026 Result", url_for(region) + "&v=2", f"RRB {region}", seen_at=later,
+                              category="Post-exam")])
+    report = dispatch(store, notifier, SOURCES, now=later)
+    assert len(notifier.sent) == 1 and report.late_regions == 0 and report.merged == 2
+
+
+def test_title_known_only_from_baseline_never_alerts(store):
+    store.add_new([Notice("Old notice", url_for("Mumbai"), "RRB Mumbai", seen_at=T0)], is_baseline=True)
+    later = utc_now() + timedelta(hours=5)
+    store.add_new([Notice("Old notice", url_for("Patna"), "RRB Patna", seen_at=later)])
+    notifier = FakeNotifier()
+    report = dispatch(store, notifier, SOURCES, now=later)
+    assert notifier.attempts == 0 and report.merged == 1
+
+
+def test_late_region_alert_is_sent_once_even_across_a_failure_and_restart(tmp_path):
+    db = tmp_path / "n.db"
+    now = utc_now()
+    later = now + timedelta(hours=4)
+    with NoticeStore(db) as s:
+        for src in SOURCES:
+            s.mark_baselined(src.name)
+        s.add_new(national("CEN 10/2026 Result", regions=["Mumbai"], seen_at=now))
+        dispatch(s, FakeNotifier(), SOURCES, now=now)
+        s.add_new(national("CEN 10/2026 Result", regions=["Patna"], seen_at=later))
+        broken = FakeNotifier(outcomes=[fail()])
+        dispatch(s, broken, SOURCES, now=later)
+        assert broken.sent == [] and s.count(status="pending") == 1
+
+    with NoticeStore(db) as s:                       # restart; Telegram works again
+        n = FakeNotifier(first_id=500)
+        assert s.add_new(national("CEN 10/2026 Result", regions=["Mumbai", "Patna"], seen_at=later)) == []
+        dispatch(s, n, SOURCES, now=later + timedelta(minutes=1))
+        assert len(n.sent) == 1 and "Appeared on: Patna" in n.sent[0]
+
+    with NoticeStore(db) as s:                       # another restart: nothing to send
+        n = FakeNotifier(first_id=600)
+        dispatch(s, n, SOURCES, now=later + timedelta(minutes=2))
+        assert n.attempts == 0 and n.edit_attempts == 0
+
+
+# --- "Update: previous entry" ---------------------------------------------
+
+LINK = "https://rrb.indianrailways.gov.in/getdata?loc=siliguri&cenum=06/2024&category=Document%20Verification"
+
+
+def test_redated_link_says_update_with_the_most_recent_older_date(store):
+    store.add_new([Notice(f"(06/2024) Document Verification ({d})", LINK, "RRB Siliguri", seen_at=T0)
+                   for d in ("31-08-2026", "15-11-2026", "04-09-2026")], is_baseline=True)
+    store.add_new([Notice("(06/2024) Document Verification (21-11-2026)", LINK, "RRB Siliguri")])
+    notifier = FakeNotifier()
+    dispatch(store, notifier, SOURCES)
+    assert "🔄 Update: previous entry 15 Nov 2026" in notifier.sent[0]
+    assert notifier.sent[0].count("Update:") == 1
+
+
+def test_no_update_line_for_a_new_link_or_other_region_or_newer_date(store):
+    store.add_new([
+        Notice("(06/2024) Document Verification (15-11-2026)", LINK, "RRB Siliguri", seen_at=T0),
+        Notice("(06/2024) Document Verification (15-11-2026)", LINK.replace("siliguri", "ajmer"),
+               "RRB Ajmer", seen_at=T0),
+        Notice("(02/2025) Selection List (30-11-2026)", LINK + "&x", "RRB Siliguri", seen_at=T0),
+    ], is_baseline=True)
+    store.add_new([
+        Notice("(08/2025) Document Verification (23-11-2026)", LINK + "&new", "RRB Siliguri"),  # new link
+        Notice("(06/2024) Document Verification (21-11-2026)", LINK.replace("siliguri", "patna"),
+               "RRB Patna"),                                               # same title, other region's link
+        Notice("(02/2025) Selection List (25-11-2026)", LINK + "&x", "RRB Siliguri"),  # older than existing
+    ])
+    notifier = FakeNotifier()
+    dispatch(store, notifier, SOURCES)
+    assert notifier.sent and all("Update:" not in m for m in notifier.sent)
+
+
+def test_update_line_survives_edits(store):
+    now = utc_now()
+    store.add_new([Notice("(06/2026) Special Notice (06-11-2026)", url_for(r, "06/2026"), f"RRB {r}",
+                          seen_at=T0) for r in ("Malda", "Mumbai")], is_baseline=True)
+    store.add_new([Notice("(06/2026) Special Notice (26-11-2026)", url_for("Malda", "06/2026"), "RRB Malda",
+                          seen_at=now)])
+    notifier = FakeNotifier()
+    dispatch(store, notifier, SOURCES, now=now)
+    assert "Update: previous entry 6 Nov 2026" in notifier.sent[0]
+    store.add_new([Notice("(06/2026) Special Notice (26-11-2026)", url_for("Mumbai", "06/2026"), "RRB Mumbai",
+                          seen_at=now)])
+    dispatch(store, notifier, SOURCES, now=now + timedelta(minutes=1))
+    assert "Malda, Mumbai" in notifier.edits[0][1] and "Update: previous entry 6 Nov 2026" in notifier.edits[0][1]
 
 
 def test_failed_edits_are_logged_and_never_resend(store, caplog):
