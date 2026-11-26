@@ -95,11 +95,157 @@ python -m exam_alert --console         :: print alerts here instead of sending t
 - **Health.** If a source fails 5 checks in a row you get **one** warning, and
   **one** "working again" message when it recovers, not a message every cycle.
 - **Daily check-in** at 9:00 AM IST: checks run, failures, and notices found in
-  the last 24 hours, so you know it's still alive. If the Mac is asleep or off
+  the last 24 hours, so you know it's still alive. If the app isn't running
   at 9:00, it is sent when the app is running again (up to 9:00 PM that day) and
   says it was sent late.
 
-## 5. Run in the background on a Mac (launchd)
+## 5. Deploy on Azure (runs 24/7)
+
+This is where exam-alert runs now. It moved from the Mac on 26 Nov 2026; the Mac
+LaunchAgent was uninstalled. **Run only one copy at a time** (VM, Mac or
+Windows), or the same notice is alerted twice.
+
+### What was created
+
+Everything is in one resource group, `rg-exam-alert`, in **India South Central
+(Hyderabad)**. The Azure for Students subscription only allows a few regions
+(UAE North, Korea Central, India South Central, Indonesia Central, Malaysia
+West); Central India and South India are not among them.
+
+| Resource | Name | Details |
+|---|---|---|
+| Virtual machine | `vm-exam-alert` | Standard_B2ats_v2 (2 vCPU, 1 GiB RAM), Ubuntu 24.04 LTS, SSH key login only (passwords disabled), auto-shutdown off |
+| OS disk | `osdisk-exam-alert` | Premium SSD, 64 GiB (P6) |
+| Public IP | `pip-exam-alert` | Standard, static |
+| Network | `vnet-exam-alert`, `vm-exam-alertVMNic` | private network and network card |
+| Firewall (NSG) | `nsg-exam-alert` | one inbound rule, `allow-ssh-my-ip`: port 22 from your home IP only. Nothing else is open. |
+| Budget | `exam-alert-monthly` | $5/month on the subscription, email at 50% and 100% of actual cost |
+
+On the VM:
+
+- App in `/opt/exam-alert` (a git clone), owned by the user `examalert`
+  (no login, no sudo). Its venv is in `/opt/exam-alert/venv`.
+- `.env` is `/opt/exam-alert/.env`, mode 600, owned by `examalert`.
+- The code comes from GitHub with a **read-only deploy key** (GitHub → repo
+  Settings → Deploy keys → `azure-vm-exam-alert`), so updates are `git pull`.
+- systemd service `exam-alert` (`deploy/exam-alert.service`): runs as
+  `examalert`, starts at boot, restarts 30 s after any exit. Output goes to the
+  journal; the app also writes `/opt/exam-alert/logs/app.log`.
+- Daily database backup at 03:00 IST (`deploy/backup_db.sh`, cron file
+  `deploy/exam-alert.cron`): `data/backups/notices-YYYY-MM-DD.db.gz`, last 7 kept,
+  each checked with `PRAGMA integrity_check`. Result lines go to `logs/backup.log`.
+- Security updates install automatically every day. If one needs a reboot
+  (e.g. a new kernel), the VM reboots at 03:30 IST and the service starts again.
+- 1 GiB swap file, journal capped at 200 MB.
+- The server clock is UTC. Alerts and the 9:00 check-in use IST as before;
+  `app.log` times are UTC; `scripts/vm_status.sh` shows log times in IST.
+
+`deploy/server_setup.sh` does all of the server setup and can be run again safely.
+
+### Costs (checked 26 Nov 2026)
+
+Azure for Students: $100 credit for 12 months, no card. Azure can't charge you
+anything beyond the credit; if the credit runs out, the subscription is disabled.
+
+| Item | Free amount (first 12 months) | Monthly cost |
+|---|---|---|
+| B2ats v2 VM | 750 hours/month (enough for one VM 24/7) | $0 |
+| P6 64 GiB SSD | 2 × P6 disks | $0 |
+| Data out | 15 GB (12 months) + 100 GB (always) | $0 (this app uses well under 1 GB) |
+| Network, firewall, budget | always free | $0 |
+| **Standard static public IP** | **not free** | **about $3.65** ($0.005/hour) |
+| **Total** | | **about $3.65/month, about $44/year from the credit** |
+
+The OS disk is 64 GiB on purpose: smaller premium disks (P4, the 30 GiB
+default) are not in the free list.
+
+After the 12 free months (around Nov 2027) the same setup would cost about
+$19/month (VM about $4.50, disk about $10.90, IP $3.65), so decide by then.
+
+Check the spend: Azure portal → **Cost Management** → Cost analysis, and the
+portal's **Education** page for remaining credit. Free-service usage shows up a
+day or two after use.
+
+### Update the code on the VM
+
+```bash
+git push                    # the VM pulls from GitHub, not from this Mac
+scripts/deploy.sh           # git pull, pip install -r requirements.txt, restart, show the log
+```
+
+`deploy.sh` also installs a changed `deploy/exam-alert.service` or
+`deploy/exam-alert.cron`. Changes to `.env` are not in git: copy the file again
+(see "Copy .env" below) and restart.
+
+### Check status
+
+```bash
+scripts/vm_status.sh        # service state, uptime, disk, last backup, last 30 log lines
+scripts/vm_status.sh 200    # more log lines
+```
+
+Log in yourself:
+
+```bash
+ssh -i ~/.ssh/exam_alert_azure azureuser@<VM IP>
+sudo journalctl -u exam-alert -f                 # follow the log (UTC times)
+sudo tail -f /opt/exam-alert/logs/app.log        # the app's own log
+sudo systemctl restart exam-alert                # restart
+```
+
+Get the VM IP with
+`az network public-ip show -g rg-exam-alert -n pip-exam-alert --query ipAddress -o tsv`.
+The helper scripts look it up themselves (they need `az login`; or set
+`EXAM_ALERT_HOST=<VM IP>`).
+
+### When your home IP changes
+
+SSH only accepts your current home IP, and home IPs change. If SSH (or
+`deploy.sh` / `vm_status.sh`) times out, run:
+
+```bash
+scripts/azure_allow_my_ip.sh
+```
+
+It points the firewall rule at your new IP and removes the old one. The app
+keeps running either way; this only affects your SSH access.
+
+### Copy .env (only if you change the token or chat ID)
+
+```bash
+IP=$(az network public-ip show -g rg-exam-alert -n pip-exam-alert --query ipAddress -o tsv)
+scp -i ~/.ssh/exam_alert_azure .env azureuser@$IP:/home/azureuser/.env.upload
+ssh -i ~/.ssh/exam_alert_azure azureuser@$IP 'sudo install -o examalert -g examalert -m 600 /home/azureuser/.env.upload /opt/exam-alert/.env && shred -u /home/azureuser/.env.upload && sudo systemctl restart exam-alert'
+```
+
+### Stop everything if the credit runs low
+
+Pause (no alerts while paused; the static IP still costs about $3.65/month):
+
+```bash
+az vm deallocate -g rg-exam-alert -n vm-exam-alert
+az vm start -g rg-exam-alert -n vm-exam-alert      # resume later
+```
+
+Delete everything (no more cost at all). Copy the database first if you want to
+keep the alert history, e.g. to run it on another machine:
+
+```bash
+IP=$(az network public-ip show -g rg-exam-alert -n pip-exam-alert --query ipAddress -o tsv)
+ssh -i ~/.ssh/exam_alert_azure azureuser@$IP 'sudo systemctl stop exam-alert && sudo cp /opt/exam-alert/data/notices.db /tmp/notices.db && sudo chmod 644 /tmp/notices.db'
+scp -i ~/.ssh/exam_alert_azure azureuser@$IP:/tmp/notices.db data/notices.db
+az group delete -n rg-exam-alert --yes                     # VM, disk, IP, network: all gone
+az consumption budget delete --budget-name exam-alert-monthly   # optional
+```
+
+Then remove the deploy key on GitHub (repo Settings → Deploy keys).
+
+## 6. Run in the background on a Mac (launchd)
+
+**Retired:** exam-alert runs on the Azure VM now (section 5) and this
+LaunchAgent was uninstalled. The Mac's `data/notices.db` is a copy from the
+move and is now out of date. Use this section only if you move back, after
+stopping the VM and copying its database here (see "Stop everything" above).
 
 Install (starts now, starts again at every login, restarts automatically if it crashes):
 
@@ -129,9 +275,9 @@ letting the Mac go to sleep pauses it completely, so no checks and no alerts
 until the Mac wakes up. It also only runs while you are logged in. It resumes
 on its own after wake. To reduce sleeping while plugged in: System Settings →
 Battery (or Energy) → turn on "Prevent automatic sleeping when the display is
-off". A closed lid still sleeps. For 24/7 use, run it on the Windows PC.
+off". A closed lid still sleeps. For 24/7 use, run it on the Azure VM (section 5).
 
-## 6. Run 24/7 on Windows (Task Scheduler)
+## 7. Run 24/7 on Windows (Task Scheduler)
 
 `run.bat` starts the app and restarts it 60 seconds after any crash. Task
 Scheduler starts `run.bat` when the PC boots, even before you log in.
@@ -190,7 +336,7 @@ A sleeping PC can't check anything. Change these:
 - Optional: in the BIOS/UEFI, enable "Restore on AC power loss" (or similar) so
   the PC turns back on after a power cut.
 
-## 7. Test
+## 8. Test
 
 ```bat
 python -m pytest -q
@@ -226,8 +372,9 @@ selector, write a custom adapter (see `exam_alert/adapters/__init__.py`).
 ## Known limitations
 
 - Alerts arrive up to about 15 minutes after RRB posts (each region is checked
-  every 15 minutes), plus any time the Mac is asleep. The first region to be
-  checked triggers the alert; the region list then fills in by edits.
+  every 15 minutes), plus any time the app isn't running (e.g. while the VM
+  reboots). The first region to be checked triggers the alert; the region list
+  then fills in by edits.
 - If the app is killed in the split second after Telegram accepted a message but
   before the database recorded it, or if Telegram delivers a message but the
   reply times out, that message is sent again on the next try. Telegram has no
@@ -242,7 +389,7 @@ selector, write a custom adapter (see `exam_alert/adapters/__init__.py`).
   (23-11-2026)") within 3 hours count as one notice: the second region is added
   to the first alert's region list, not sent separately.
 - A national notice that reaches some regions more than 3 hours after the first
-  alert (e.g. while the Mac slept) gives one extra "notice on a new region"
+  alert (e.g. while the app was stopped) gives one extra "notice on a new region"
   message for those regions.
 - Alerts sent before the fast-alerts update can't be edited; regions that appear
   for them within 3 hours are only recorded.

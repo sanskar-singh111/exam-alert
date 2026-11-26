@@ -1,0 +1,5 @@
+# Installed to /etc/cron.d/exam-alert. The server clock is UTC.
+# Daily database backup at 21:30 UTC = 03:00 IST, keeping the last 7.
+SHELL=/bin/bash
+PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+30 21 * * * examalert /bin/bash /opt/exam-alert/deploy/backup_db.sh >> /opt/exam-alert/logs/backup.log 2>&1

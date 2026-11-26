@@ -1,0 +1,37 @@
+#!/usr/bin/env bash
+# Daily backup of data/notices.db, run by cron as the app user (see exam-alert.cron).
+# Writes data/backups/notices-YYYY-MM-DD.db.gz and keeps the newest 7.
+# sqlite3's .backup is safe while the app is running.
+set -euo pipefail
+
+APP_DIR=${APP_DIR:-/opt/exam-alert}
+DB="$APP_DIR/data/notices.db"
+DEST="$APP_DIR/data/backups"
+KEEP=7
+
+now() { date -u +%Y-%m-%dT%H:%M:%SZ; }
+
+[ -f "$DB" ] || { echo "$(now) backup FAILED: $DB not found" >&2; exit 1; }
+mkdir -p "$DEST"
+name="notices-$(date -u +%Y-%m-%d).db"
+tmp="$DEST/.$name.tmp"
+rm -f "$tmp" "$tmp.gz"
+
+sqlite3 -cmd ".timeout 30000" "$DB" ".backup '$tmp'"
+check=$(sqlite3 "$tmp" "PRAGMA integrity_check;")
+if [ "$check" != "ok" ]; then
+  echo "$(now) backup FAILED integrity check: $check" >&2
+  rm -f "$tmp"
+  exit 1
+fi
+rows=$(sqlite3 "$tmp" "SELECT count(*) FROM notices;")
+gzip -9 -c "$tmp" > "$tmp.gz"
+mv -f "$tmp.gz" "$DEST/$name.gz"
+rm -f "$tmp"
+
+# Keep the newest $KEEP (file names sort by date).
+ls -1 "$DEST"/notices-*.db.gz | sort -r | tail -n +$((KEEP + 1)) | while read -r old; do
+  rm -f -- "$old"
+done
+
+echo "$(now) backup ok: $name.gz ($rows notices, $(ls -1 "$DEST"/notices-*.db.gz | wc -l) kept)"

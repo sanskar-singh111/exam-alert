@@ -1,0 +1,44 @@
+# systemd unit for exam-alert on the Azure VM. Installed to
+# /etc/systemd/system/exam-alert.service by deploy/server_setup.sh and scripts/deploy.sh.
+[Unit]
+Description=exam-alert: Telegram alerts for new exam notices
+Wants=network-online.target
+After=network-online.target
+# Never stop retrying (Restart=always below).
+StartLimitIntervalSec=0
+
+[Service]
+Type=simple
+User=examalert
+Group=examalert
+WorkingDirectory=/opt/exam-alert
+ExecStart=/opt/exam-alert/venv/bin/python -m exam_alert
+Environment=PYTHONUNBUFFERED=1
+Environment=PYTHONIOENCODING=utf-8
+Restart=always
+RestartSec=30
+# On SIGTERM the app finishes the check in progress (up to about a minute with
+# retries) and exits cleanly.
+TimeoutStopSec=120
+
+# Console output (INFO and up) goes to the journal: journalctl -u exam-alert.
+# The app also writes its own detailed log to /opt/exam-alert/logs/app.log.
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=exam-alert
+
+# Hardening: the app only writes its database and its logs.
+NoNewPrivileges=true
+ProtectSystem=strict
+ReadWritePaths=/opt/exam-alert/data /opt/exam-alert/logs
+ProtectHome=true
+PrivateTmp=true
+PrivateDevices=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictSUIDSGID=true
+LockPersonality=true
+
+[Install]
+WantedBy=multi-user.target
