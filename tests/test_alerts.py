@@ -29,19 +29,32 @@ def national(title: str, regions=REGIONS, seen_at=T0, category="Post-exam") -> l
 
 
 class FakeNotifier:
-    """Records what would be sent. `outcomes` lets a test make sends fail."""
+    """Records what would be sent or edited. `outcomes` / `edit_outcomes` let a test make calls fail."""
 
-    def __init__(self, outcomes=None):
+    def __init__(self, outcomes=None, edit_outcomes=None, first_id=100):
         self.outcomes = list(outcomes or [])
+        self.edit_outcomes = list(edit_outcomes or [])
         self.sent: list[str] = []
+        self.edits: list[tuple[int, str]] = []
         self.attempts = 0
+        self.edit_attempts = 0
+        self.first_id = first_id
 
     def send(self, text):
         self.attempts += 1
         assert utf16_len(text) <= MESSAGE_LIMIT
-        result = self.outcomes.pop(0) if self.outcomes else SendResult(ok=True, message_id=100 + self.attempts)
+        result = (self.outcomes.pop(0) if self.outcomes
+                  else SendResult(ok=True, message_id=self.first_id + self.attempts))
         if result.ok:
             self.sent.append(text)
+        return result
+
+    def edit(self, message_id, text):
+        self.edit_attempts += 1
+        assert utf16_len(text) <= MESSAGE_LIMIT
+        result = self.edit_outcomes.pop(0) if self.edit_outcomes else SendResult(ok=True, message_id=message_id)
+        if result.ok:
+            self.edits.append((message_id, text))
         return result
 
 
@@ -143,27 +156,155 @@ def test_national_notice_becomes_one_alert_listing_all_regions(store):
     assert store.count(status="pending") == 0
 
 
-def test_waits_for_the_full_cycle_so_the_region_list_is_complete(store):
-    check_all(store, when=T0 - timedelta(minutes=1))           # previous cycle
-    store.add_new(national("CEN 05/2026 Admit Card", regions=["Chandigarh", "Mumbai"]))
+def test_first_sighting_on_one_region_is_sent_immediately(store):
+    # Only Chandigarh has been checked since the notice appeared; nothing waits for the rest.
+    check_all(store, when=T0 - timedelta(minutes=10))
+    store.add_new(national("CEN 05/2026 Admit Card", regions=["Chandigarh"], seen_at=utc_now()))
     store.record_check("RRB Chandigarh", ok=True)
-    store.record_check("RRB Mumbai", ok=True)
     notifier = FakeNotifier()
 
     report = dispatch(store, notifier, SOURCES)
-    assert notifier.sent == [] and report.notices_waiting == 1
+    assert report.messages_sent == 1 and report.notices_alerted == 1
+    assert "Appeared on: Chandigarh" in notifier.sent[0]
+    row = store.conn.execute("SELECT status, message_id FROM notices").fetchone()
+    assert row["status"] == "sent" and row["message_id"] == 101
+    saved = store.conn.execute("SELECT message_id, last_text FROM alert_messages").fetchone()
+    assert saved["message_id"] == 101 and saved["last_text"] == notifier.sent[0]
 
-    check_all(store)                                             # rest of the cycle done
-    dispatch(store, notifier, SOURCES)
-    assert len(notifier.sent) == 1
-    assert "Appeared on: Chandigarh, Mumbai" in notifier.sent[0]
 
-
-def test_max_wait_sends_even_if_a_source_never_finishes_its_check(store):
-    store.add_new(national("Old pending notice", regions=["Patna"], seen_at=T0 - timedelta(hours=2)))
+def test_more_regions_edit_the_same_message_instead_of_a_new_alert(store):
+    now = utc_now()
+    store.add_new(national("CEN 05/2026 Admit Card", regions=["Chandigarh"], seen_at=now))
     notifier = FakeNotifier()
-    dispatch(store, notifier, SOURCES)
-    assert len(notifier.sent) == 1
+    dispatch(store, notifier, SOURCES, now=now)
+
+    store.add_new(national("CEN 05/2026 Admit Card", regions=["Mumbai"], seen_at=now + timedelta(seconds=43)))
+    report = dispatch(store, notifier, SOURCES, now=now + timedelta(seconds=45))
+    assert len(notifier.sent) == 1                       # still one alert
+    assert report.merged == 1 and report.edits_made == 1
+    message_id, text = notifier.edits[0]
+    assert message_id == 101
+    assert "Appeared on: Chandigarh, Mumbai" in text
+    assert text.splitlines()[0] == notifier.sent[0].splitlines()[0]    # same header
+    assert "CEN 05/2026 Admit Card" in text and "Open notice" in text
+
+    dispatch(store, notifier, SOURCES, now=now + timedelta(minutes=10))
+    assert len(notifier.edits) == 1                      # nothing changed: no edit
+
+
+def test_edits_are_debounced_to_one_per_two_minutes(store):
+    now = utc_now()
+    store.add_new(national("CEN 06/2026 Result", regions=["Ahmedabad"], seen_at=now))
+    notifier = FakeNotifier()
+    dispatch(store, notifier, SOURCES, now=now)
+
+    t = now
+    for region in ["Ajmer", "Bengaluru", "Bhopal", "Bhubaneswar"]:     # a new region every 43 s
+        t += timedelta(seconds=43)
+        store.add_new(national("CEN 06/2026 Result", regions=[region], seen_at=t))
+        dispatch(store, notifier, SOURCES, now=t)
+    # t+43s: edit; +86s, +129s: too soon; +172s: 2 min after the first edit, edit again.
+    edit_times = len(notifier.edits)
+    assert edit_times == 2
+    assert "Ahmedabad, Ajmer, Bengaluru +2 more" in notifier.edits[-1][1]
+
+    report = dispatch(store, notifier, SOURCES, now=t + timedelta(seconds=30))
+    assert report.edits_waiting == 0 and len(notifier.edits) == 2     # already up to date
+
+
+def test_pending_change_waits_for_the_gap_then_is_sent(store):
+    now = utc_now()
+    store.add_new(national("CEN 06/2026 Result", regions=["Ahmedabad"], seen_at=now))
+    notifier = FakeNotifier()
+    dispatch(store, notifier, SOURCES, now=now)
+    store.add_new(national("CEN 06/2026 Result", regions=["Ajmer"], seen_at=now))
+    dispatch(store, notifier, SOURCES, now=now + timedelta(seconds=10))          # edit 1
+    store.add_new(national("CEN 06/2026 Result", regions=["Bengaluru"], seen_at=now))
+    report = dispatch(store, notifier, SOURCES, now=now + timedelta(seconds=70))
+    assert report.edits_waiting == 1 and len(notifier.edits) == 1
+    report = dispatch(store, notifier, SOURCES, now=now + timedelta(seconds=131))
+    assert report.edits_made == 1 and "Ahmedabad, Ajmer, Bengaluru" in notifier.edits[-1][1]
+
+
+def test_no_edits_after_three_hours_but_still_no_second_alert(store):
+    now = utc_now()
+    store.add_new(national("CEN 07/2026 Result", regions=["Patna"], seen_at=now))
+    notifier = FakeNotifier()
+    dispatch(store, notifier, SOURCES, now=now)
+
+    later = now + timedelta(hours=3, minutes=1)
+    store.add_new(national("CEN 07/2026 Result", regions=["Ranchi"], seen_at=later))
+    report = dispatch(store, notifier, SOURCES, now=later)
+    assert notifier.edits == [] and len(notifier.sent) == 1
+    assert report.merged == 1 and store.count(status="merged") == 1
+
+    # Just inside the window, an edit is still made.
+    inside_window = now + timedelta(hours=2, minutes=59)
+    report = dispatch(store, notifier, SOURCES, now=inside_window)
+    assert report.edits_made == 1 and "Patna, Ranchi" in notifier.edits[0][1]
+
+
+def test_failed_edits_are_logged_and_never_resend(store, caplog):
+    now = utc_now()
+    store.add_new(national("CEN 08/2026 Result", regions=["Jammu"], seen_at=now))
+    notifier = FakeNotifier(edit_outcomes=[
+        SendResult(ok=False, error="429 Too Many Requests", retry_after=300),        # rate limited
+        SendResult(ok=False, error="ConnectionError: reset"),                         # network
+        SendResult(ok=False, error="400 Bad Request: message to edit not found", permanent=True),
+    ])
+    dispatch(store, notifier, SOURCES, now=now)
+    store.add_new(national("CEN 08/2026 Result", regions=["Kolkata"], seen_at=now))
+
+    with caplog.at_level("WARNING"):
+        r1 = dispatch(store, notifier, SOURCES, now=now + timedelta(seconds=10))
+    assert r1.edits_failed == 1 and "Could not edit message 101" in caplog.text
+    # Rate limit asked for 300 s, so 3 minutes later it still waits.
+    r2 = dispatch(store, notifier, SOURCES, now=now + timedelta(minutes=3))
+    assert notifier.edit_attempts == 1 and r2.edits_waiting == 1
+    r3 = dispatch(store, notifier, SOURCES, now=now + timedelta(minutes=6))       # network error
+    assert r3.edits_failed == 1 and notifier.edit_attempts == 2
+    r4 = dispatch(store, notifier, SOURCES, now=now + timedelta(minutes=9))       # message deleted
+    assert r4.edits_failed == 1 and notifier.edit_attempts == 3
+    # Permanent failure: never tried again, and never a second alert.
+    store.add_new(national("CEN 08/2026 Result", regions=["Malda"], seen_at=now))
+    dispatch(store, notifier, SOURCES, now=now + timedelta(minutes=20))
+    assert notifier.edit_attempts == 3 and len(notifier.sent) == 1
+    assert store.count(status="sent") == 1 and store.count(status="merged") == 2
+    row = store.conn.execute("SELECT closed, last_error FROM alert_messages").fetchone()
+    assert row["closed"] == 1 and "not found" in row["last_error"]
+
+
+def test_no_duplicate_after_restart_and_edits_continue(tmp_path):
+    db = tmp_path / "n.db"
+    now = utc_now()
+    with NoticeStore(db) as s:
+        for src in SOURCES:
+            s.mark_baselined(src.name)
+        s.add_new(national("CEN 09/2026 Result", regions=["Mumbai"], seen_at=now))
+        first = FakeNotifier()
+        dispatch(s, first, SOURCES, now=now)
+        assert len(first.sent) == 1
+
+    # Restart: a fresh process, same database. The notice is seen again on Mumbai
+    # (already stored) and for the first time on Patna.
+    with NoticeStore(db) as s:
+        again = national("CEN 09/2026 Result", regions=["Mumbai", "Patna"], seen_at=now + timedelta(minutes=1))
+        assert [n.source for n in s.add_new(again)] == ["RRB Patna"]
+        second = FakeNotifier(first_id=500)
+        report = dispatch(s, second, SOURCES, now=now + timedelta(minutes=1))
+        assert second.sent == [] and second.attempts == 0
+        assert report.edits_made == 1 and second.edits[0][0] == 101
+        assert "Mumbai, Patna" in second.edits[0][1]
+
+
+def test_late_region_after_an_old_style_alert_is_tracked_without_edit(store):
+    # Alerts sent before this version have no saved message to edit.
+    store.add_new(national("Old alert", regions=["Mumbai"], seen_at=T0))
+    store.set_status([r.id for r in store.pending_notices()], "sent", message_id=7)
+    store.add_new(national("Old alert", regions=["Patna"], seen_at=utc_now()))
+    notifier = FakeNotifier()
+    report = dispatch(store, notifier, SOURCES)
+    assert report.merged == 1 and notifier.attempts == 0 and notifier.edit_attempts == 0
 
 
 def test_region_posting_later_does_not_alert_again(store):
@@ -173,12 +314,13 @@ def test_region_posting_later_does_not_alert_again(store):
     dispatch(store, notifier, SOURCES)
     assert len(notifier.sent) == 1
 
-    # The 21st region posts the same notice an hour later.
+    # The 21st region posts the same notice an hour later: same message, edited.
     store.add_new(national("CEN 02/2026 Result", regions=[REGIONS[20]], seen_at=utc_now()))
     check_all(store)
     report = dispatch(store, notifier, SOURCES)
     assert len(notifier.sent) == 1 and report.merged == 1
     assert store.count(status="merged") == 1
+    assert "All 21 regions" in notifier.edits[0][1]
 
 
 def test_title_already_in_baseline_is_not_alerted(store):
@@ -243,6 +385,25 @@ def test_permanently_rejected_message_does_not_block_the_others(store):
 
 
 # --- health messages ------------------------------------------------------
+
+def test_notice_and_health_messages_are_sent_separately(store):
+    store.enqueue("heartbeat", detail="💓 check-in", wait_for_cycle=False)
+    store.add_new(national("CEN 03/2026 Result", regions=["Mumbai"]))
+    notifier = FakeNotifier()
+    dispatch(store, notifier, SOURCES)
+    assert len(notifier.sent) == 2
+    assert "CEN 03/2026" in notifier.sent[0] and "check-in" not in notifier.sent[0]
+    assert "check-in" in notifier.sent[1]
+
+
+def test_room_is_kept_for_the_region_list_to_grow():
+    for n in (10, 20):
+        blocks = [Block("x" * 300, notice_ids=[i], is_notice=True, group_key=str(i), reserve=60)
+                  for i in range(n)]
+        for m in pack_messages(blocks):
+            grown = utf16_len(m.text) + 60 * len(m.blocks)
+            assert grown <= MESSAGE_LIMIT
+
 
 def test_cycle_complete_rule():
     now = utc_now()

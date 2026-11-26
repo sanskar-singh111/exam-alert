@@ -3,9 +3,13 @@
 Delivery rules:
 - Notices with the same normalised title are ONE alert listing every region
   they appeared on. Per-region rows stay in the DB.
-- A group waits until every source has been checked once since it was first
-  seen (one full cycle), so the region list is complete. Safety cap: it is
-  sent anyway after `max_wait`.
+- A new notice is sent as soon as it is first seen on any region; nothing
+  waits for the other regions.
+- When the same notice then shows up on more regions, the message already
+  sent is EDITED to update its region list: at most one edit per message
+  every EDIT_MIN_GAP, and no edits once EDIT_WINDOW has passed since it was
+  sent. Later regions are still recorded, just not shown. A failed edit is
+  logged and skipped; it never causes a second alert.
 - A row is marked "sent" only after Telegram confirms the message that
   contained it. Failed sends stay pending and are retried next time.
 """
@@ -21,7 +25,7 @@ from zoneinfo import ZoneInfo
 
 from .config import SourceConfig
 from .models import utc_now
-from .storage import NoticeStore, OutboxItem, StoredNotice
+from .storage import AlertMessage, NoticeStore, OutboxItem, StoredNotice
 from .telegram import MESSAGE_LIMIT, Notifier, utf16_len
 
 log = logging.getLogger(__name__)
@@ -30,6 +34,9 @@ IST = ZoneInfo("Asia/Kolkata")
 MAX_TITLE_CHARS = 400
 MAX_REGION_NAMES = 3
 STALE_HEARTBEAT = timedelta(hours=12)
+EDIT_MIN_GAP = timedelta(minutes=2)    # at most one edit per message in this time
+EDIT_WINDOW = timedelta(hours=3)       # no edits after this long since the message was sent
+REGION_GROWTH_RESERVE = 60             # room left per notice for its region list to grow by edits
 
 
 # --- grouping -------------------------------------------------------------
@@ -122,12 +129,15 @@ class Block:
     notice_ids: list[int] = field(default_factory=list)
     outbox_ids: list[int] = field(default_factory=list)
     is_notice: bool = False
+    group_key: str | None = None
+    reserve: int = 0          # extra room to keep free for later edits of this block
 
 
 @dataclass
 class Message:
     text: str
     blocks: list[Block]
+    header: str = ""
 
 
 HEADER_RESERVE = 80   # room for the header line
@@ -140,7 +150,7 @@ def pack_messages(blocks: list[Block], limit: int = MESSAGE_LIMIT) -> list[Messa
     current: list[Block] = []
     size = 0
     for b in blocks:
-        n = utf16_len(b.text) + 2   # + blank line between blocks
+        n = utf16_len(b.text) + 2 + b.reserve   # + blank line between blocks
         if current and size + n > budget:
             chunks.append(current)
             current, size = [], 0
@@ -160,7 +170,7 @@ def pack_messages(blocks: list[Block], limit: int = MESSAGE_LIMIT) -> list[Messa
             header += f" (part {i}/{len(chunks)})"
         text = header + "\n\n" + "\n\n".join(b.text for b in chunk)
         assert utf16_len(text) <= limit, "block too large for one message"
-        messages.append(Message(text=text, blocks=chunk))
+        messages.append(Message(text=text, blocks=chunk, header=header))
     return messages
 
 
@@ -170,9 +180,11 @@ def pack_messages(blocks: list[Block], limit: int = MESSAGE_LIMIT) -> list[Messa
 class DispatchReport:
     messages_sent: int = 0
     notices_alerted: int = 0
-    notices_waiting: int = 0     # pending, waiting for the cycle to complete
     merged: int = 0              # duplicates of already-alerted titles
     failed_messages: int = 0
+    edits_made: int = 0          # region lists updated in messages already sent
+    edits_failed: int = 0
+    edits_waiting: int = 0       # a change is ready but the message was edited < EDIT_MIN_GAP ago
     errors: list[str] = field(default_factory=list)
 
 
@@ -183,9 +195,11 @@ def dispatch(store: NoticeStore, notifier: Notifier, sources: list[SourceConfig]
     if max_wait is None:
         max_wait = timedelta(minutes=2 * max((s.check_interval_minutes for s in sources), default=15))
     labels = {s.name: s.label or s.name for s in sources}
+    order = [s.name for s in sources]
     last_checked = {s.name: store.last_checked(s.name) for s in sources}
 
     # 1. Rows whose title was already alerted (or baselined) are tracked, not re-sent.
+    #    If the alert is recent, step 4 adds their region to it by an edit.
     pending = store.pending_notices()
     known = store.known_group_keys(r.group_key for r in pending)
     merged_ids = [r.id for r in pending if r.group_key in known]
@@ -195,32 +209,47 @@ def dispatch(store: NoticeStore, notifier: Notifier, sources: list[SourceConfig]
         log.info("%d new row(s) match notices already alerted; tracked without a new alert", len(merged_ids))
     pending = [r for r in pending if r.group_key not in known]
 
-    # 2. Group by title; keep only groups whose check cycle is complete.
-    blocks: list[Block] = []
-    for g in group_notices(pending, [s.name for s in sources]):
-        if cycle_complete(g.first_seen, last_checked, now, max_wait):
-            blocks.append(Block(format_group(g, labels, len(sources)), notice_ids=g.row_ids, is_notice=True))
-        else:
-            report.notices_waiting += 1
+    # 2. New notices: send now, one block per title.
+    notice_blocks = [Block(format_group(g, labels, len(sources)), notice_ids=g.row_ids, is_notice=True,
+                           group_key=g.key, reserve=REGION_GROWTH_RESERVE)
+                     for g in group_notices(pending, order)]
+    connection_ok = _send_all(pack_messages(notice_blocks), store, notifier, report, now)
 
-    # 3. Health / heartbeat messages.
+    # 3. Health / heartbeat messages, in their own messages so notice messages can be edited.
+    outbox_blocks: list[Block] = []
     for item in store.pending_outbox():
         if item.kind == "heartbeat" and now - item.created_at > STALE_HEARTBEAT:
             store.mark_outbox_sent([item.id], message_id=None)   # too old to be useful
             continue
         if item.wait_for_cycle and not cycle_complete(item.created_at, last_checked, now, max_wait):
             continue
-        blocks.append(Block(format_outbox(item, labels), outbox_ids=[item.id]))
+        outbox_blocks.append(Block(format_outbox(item, labels), outbox_ids=[item.id]))
+    if connection_ok:
+        connection_ok = _send_all(pack_messages(outbox_blocks), store, notifier, report, now)
 
-    # 4. Send. Mark as sent only after Telegram confirms each message.
-    for msg in pack_messages(blocks):
+    # 4. Update the region list of recent alerts that appeared on more regions.
+    if connection_ok:
+        _edit_recent_alerts(store, notifier, labels, order, len(sources), now, report)
+    return report
+
+
+def _send_all(messages: list[Message], store: NoticeStore, notifier: Notifier,
+              report: DispatchReport, now: datetime) -> bool:
+    """Send messages; mark each one only after Telegram confirms it.
+
+    Returns False if Telegram/the network looks down (the caller sends nothing more).
+    """
+    for msg in messages:
         result = notifier.send(msg.text)
         if result.ok:
-            for b in msg.blocks:
-                if b.notice_ids:
-                    store.set_status(b.notice_ids, "sent", message_id=result.message_id)
-                if b.outbox_ids:
-                    store.mark_outbox_sent(b.outbox_ids, message_id=result.message_id)
+            notice_ids = [i for b in msg.blocks for i in b.notice_ids]
+            if notice_ids:
+                store.record_alert_message(result.message_id, msg.header,
+                                           [b.group_key for b in msg.blocks if b.is_notice],
+                                           msg.text, notice_ids, when=now)
+            outbox_ids = [i for b in msg.blocks for i in b.outbox_ids]
+            if outbox_ids:
+                store.mark_outbox_sent(outbox_ids, message_id=result.message_id)
             report.messages_sent += 1
             report.notices_alerted += sum(b.is_notice for b in msg.blocks)
             log.info("Message %s delivered (%d block(s))", result.message_id, len(msg.blocks))
@@ -229,5 +258,44 @@ def dispatch(store: NoticeStore, notifier: Notifier, sources: list[SourceConfig]
         report.errors.append(result.error or "unknown error")
         log.error("Sending failed: %s. Will retry next cycle.", result.error)
         if not result.permanent:
-            break   # Telegram/network trouble: stop now, keep the rest pending
-    return report
+            return False   # Telegram/network trouble: stop now, keep the rest pending
+    return True
+
+
+def render_alert(store: NoticeStore, msg: AlertMessage, labels: dict[str, str], order: list[str],
+                 total_sources: int) -> str:
+    """The text a sent alert message should have now, with every region seen so far."""
+    groups = {g.key: g for g in group_notices(store.rows_for_groups(msg.group_keys), order)}
+    blocks = [format_group(groups[k], labels, total_sources) for k in msg.group_keys if k in groups]
+    return msg.header + "\n\n" + "\n\n".join(blocks)
+
+
+def _edit_recent_alerts(store: NoticeStore, notifier: Notifier, labels: dict[str, str], order: list[str],
+                        total_sources: int, now: datetime, report: DispatchReport) -> None:
+    for msg in store.editable_alert_messages(sent_after=now - EDIT_WINDOW):
+        text = render_alert(store, msg, labels, order, total_sources)
+        if text == msg.last_text:
+            continue
+        if utf16_len(text) > MESSAGE_LIMIT:
+            log.warning("Message %s would be too long after the edit; not editing it again", msg.message_id)
+            store.record_edit(msg.message_id, ok=False, when=now, error="too long", close=True)
+            report.edits_failed += 1
+            continue
+        if (msg.last_edit_at and now - msg.last_edit_at < EDIT_MIN_GAP) or \
+                (msg.next_edit_after and now < msg.next_edit_after):
+            report.edits_waiting += 1
+            continue
+        result = notifier.edit(msg.message_id, text)
+        if result.ok:
+            store.record_edit(msg.message_id, ok=True, when=now, text=text)
+            report.edits_made += 1
+            log.info("Message %s edited: region list updated", msg.message_id)
+            continue
+        report.edits_failed += 1
+        retry_at = now + timedelta(seconds=result.retry_after) if result.retry_after else None
+        store.record_edit(msg.message_id, ok=False, when=now, error=result.error,
+                          close=result.permanent, next_edit_after=retry_at)
+        if result.permanent:
+            log.warning("Could not edit message %s (%s); leaving it as it is", msg.message_id, result.error)
+        else:
+            log.warning("Could not edit message %s (%s); will try again later", msg.message_id, result.error)

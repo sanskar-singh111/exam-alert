@@ -219,6 +219,94 @@ def test_phase1_database_is_upgraded_in_place(tmp_path):
         row = store.conn.execute("SELECT status, group_key FROM notices").fetchone()
         assert row["status"] == "baseline" and row["group_key"] == "(07/2026) exam results"
         assert store.is_baselined("RRB Mumbai")
-        assert store.conn.execute("PRAGMA user_version").fetchone()[0] == 2
+        assert store.conn.execute("PRAGMA user_version").fetchone()[0] == 3
+        assert store.conn.execute("SELECT COUNT(*) FROM alert_messages").fetchone()[0] == 0
     with NoticeStore(db) as store:            # opening again is a no-op
         assert store.count() == 1
+
+
+# --- Telegram edits -------------------------------------------------------
+
+def test_edit_sends_message_id_and_treats_not_modified_as_success():
+    bot, session = make_bot([
+        _Resp({"ok": True, "result": {"message_id": 7, "text": "x"}}),
+        _Resp({"ok": False, "error_code": 400, "description": "Bad Request: message is not modified"}, 400),
+        _Resp({"ok": False, "error_code": 400, "description": "Bad Request: message to edit not found"}, 400),
+        _Resp({"ok": False, "error_code": 429, "description": "Too Many Requests",
+               "parameters": {"retry_after": 40}}, 429),
+    ])
+    ok = bot.edit(7, "<b>new</b>")
+    assert ok.ok and ok.message_id == 7
+    assert session.payloads[0]["message_id"] == 7 and session.payloads[0]["parse_mode"] == "HTML"
+    assert bot.edit(7, "same").ok
+    gone = bot.edit(7, "x")
+    assert not gone.ok and gone.permanent
+    limited = bot.edit(7, "x")
+    assert not limited.ok and not limited.permanent and limited.retry_after == 40
+    assert len(session.payloads) == 4          # an edit never retries or sleeps on its own
+
+
+# --- daily check-in after sleep -------------------------------------------
+
+def _ist(day, hour, minute=0):
+    from exam_alert.alerts import IST
+    from datetime import datetime
+    return datetime(2026, 11, day, hour, minute, tzinfo=IST)
+
+
+def test_missed_checkin_is_sent_at_start_if_today_has_none(tmp_path):
+    from exam_alert.scheduler import heartbeat_due_at_start
+    store = NoticeStore(tmp_path / "n.db")
+    assert not heartbeat_due_at_start(store, _ist(26, 8, 59))       # not 9:00 yet
+    assert heartbeat_due_at_start(store, _ist(26, 10, 15))          # missed today
+    store.enqueue("heartbeat", detail="x", wait_for_cycle=False, when=_ist(26, 9, 0))
+    assert not heartbeat_due_at_start(store, _ist(26, 10, 15))      # already sent today
+    assert not heartbeat_due_at_start(store, _ist(27, 21, 30))      # too late; wait for tomorrow
+    assert heartbeat_due_at_start(store, _ist(27, 9, 30))
+
+
+def test_checkin_job_may_run_late_after_sleep_and_says_so(tmp_path):
+    from exam_alert.scheduler import HEARTBEAT_GRACE, Runner
+    store = NoticeStore(tmp_path / "n.db")
+    store.enqueue("heartbeat", detail="x", wait_for_cycle=False, when=utc_now())   # no catch-up job
+    runner = Runner(SOURCES, store, FakeFetcher({}), FakeNotifier())
+    runner.add_jobs()
+    job = runner.scheduler.get_job("heartbeat")
+    assert job.misfire_grace_time >= HEARTBEAT_GRACE.total_seconds() >= 6 * 3600
+    assert runner.scheduler.get_job("heartbeat-catchup") is None
+    assert "sent late at 9:23 AM" in heartbeat_text(store, SOURCES, _ist(26, 9, 23))
+    assert "late" not in heartbeat_text(store, SOURCES, _ist(26, 9, 0))
+
+
+def test_new_notice_is_dispatched_right_after_the_check(tmp_path, one_source):
+    from exam_alert.scheduler import Runner
+    store = NoticeStore(tmp_path / "n.db")
+    fetcher = FakeFetcher({one_source.url: PAGE})
+    notifier = FakeNotifier()
+    runner = Runner([one_source], store, fetcher, notifier)
+    runner._check(one_source)                    # baseline
+    assert notifier.sent == []
+    fetcher.pages[one_source.url] = PAGE.replace(b"</ul>", b'<li><a href="/b.pdf">Admit card</a></li></ul>')
+    runner._check(one_source)                    # new notice: sent in the same job
+    assert len(notifier.sent) == 1 and "Admit card" in notifier.sent[0]
+
+
+# --- sleep log noise ------------------------------------------------------
+
+def test_sleep_warnings_from_apscheduler_stay_out_of_the_error_log(tmp_path, capsys):
+    setup_logging(tmp_path, quiet=True)
+    ex = logging.getLogger("apscheduler.executors.default")
+    sch = logging.getLogger("apscheduler.scheduler")
+    ex.warning('Run time of job "check RRB Malda" was missed by 0:07:41')
+    sch.warning('Execution of job "send alerts" skipped: maximum number of running instances reached (1)')
+    ex.warning("Some other scheduler problem")
+    for h in logging.getLogger().handlers:
+        h.flush()
+    console = capsys.readouterr().err
+    text = (tmp_path / "app.log").read_text(encoding="utf-8")
+    assert "was missed by" not in console and "was missed by" not in text
+    assert "maximum number" not in console and "INFO    apscheduler.scheduler" in text
+    assert "Some other scheduler problem" in console
+    for h in list(logging.getLogger().handlers):
+        logging.getLogger().removeHandler(h)
+        h.close()

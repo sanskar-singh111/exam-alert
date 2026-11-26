@@ -39,6 +39,30 @@ def setup_logging(log_dir: Path, verbose: bool = False, quiet: bool = False) -> 
     # Quiet chatty libraries.
     logging.getLogger("urllib3").setLevel(logging.WARNING)
     logging.getLogger("apscheduler").setLevel(logging.WARNING)
+    for name in ("apscheduler.executors.default", "apscheduler.scheduler"):
+        lg = logging.getLogger(name)
+        if not any(isinstance(f, SleepNoiseFilter) for f in lg.filters):
+            lg.addFilter(SleepNoiseFilter())
+
+
+class SleepNoiseFilter(logging.Filter):
+    """APScheduler warns for every job that was due while the computer slept.
+
+    "Run time of job ... was missed by" is dropped (the scheduler logs one
+    "Resumed after N min" line instead). "maximum number of running instances
+    reached" after a wake is lowered to INFO, so it stays in app.log but not in
+    launchd.err.log.
+    """
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        if record.levelno != logging.WARNING:
+            return True
+        message = record.getMessage()
+        if "was missed by" in message:
+            return False
+        if "maximum number of running instances reached" in message:
+            record.levelno, record.levelname = logging.INFO, "INFO"
+        return True
 
 
 class RedactFilter(logging.Filter):

@@ -37,7 +37,7 @@ def print_summary(results: list[CheckResult], report: DispatchReport) -> None:
         parts.append(f"{len(results) - len(checked)} skipped (not due yet)")
     print("\n" + ", ".join(parts), flush=True)
     print(f"Alerts: {report.notices_alerted} notice(s) in {report.messages_sent} message(s)"
-          + (f", {report.notices_waiting} waiting for the rest of the cycle" if report.notices_waiting else "")
+          + (f", {report.edits_made} message(s) edited" if report.edits_made else "")
           + (f", {report.merged} duplicate row(s) merged" if report.merged else "")
           + (f", {report.failed_messages} message(s) FAILED (will retry)" if report.failed_messages else ""),
           flush=True)

@@ -34,6 +34,8 @@ class SendResult:
 class Notifier(Protocol):
     def send(self, text: str) -> SendResult: ...
 
+    def edit(self, message_id: int, text: str) -> SendResult: ...
+
 
 @dataclass(frozen=True)
 class TelegramCredentials:
@@ -98,7 +100,24 @@ class TelegramNotifier:
             result = self._send_once(strip_html(text), html_mode=False)
         return result
 
+    def edit(self, message_id: int, text: str) -> SendResult:
+        """Replace the text of a message we sent earlier. One attempt, never waits on a rate limit.
+
+        Telegram refuses edits to deleted or very old messages (400); those are
+        `permanent`. "Message is not modified" counts as success.
+        """
+        payload = {"message_id": message_id}
+        result = self._request("editMessageText", text, html_mode=True, extra=payload)
+        if not result.ok and "message is not modified" in (result.error or "").lower():
+            return SendResult(ok=True, message_id=message_id)
+        if result.ok:
+            result.message_id = message_id
+        return result
+
     def _send_once(self, text: str, html_mode: bool) -> SendResult:
+        return self._request("sendMessage", text, html_mode)
+
+    def _request(self, method: str, text: str, html_mode: bool, extra: dict | None = None) -> SendResult:
         wait = self._last_send + MIN_SEND_GAP - self._clock()
         if wait > 0:
             self._sleep(wait)
@@ -106,18 +125,20 @@ class TelegramNotifier:
             "chat_id": self._creds.chat_id,
             "text": text,
             "link_preview_options": {"is_disabled": True},
+            **(extra or {}),
         }
         if html_mode:
             payload["parse_mode"] = "HTML"
         try:
-            data = self.call("sendMessage", payload)
+            data = self.call(method, payload)
         except RuntimeError as exc:
             return SendResult(ok=False, error=str(exc))
         finally:
             self._last_send = self._clock()
 
         if data.get("ok"):
-            return SendResult(ok=True, message_id=data["result"]["message_id"])
+            res = data.get("result")
+            return SendResult(ok=True, message_id=res.get("message_id") if isinstance(res, dict) else None)
         code = data.get("error_code") or data.get("http_status")
         desc = redact(data.get("description", "unknown error"), self._creds.token)
         if code == 429:
@@ -138,6 +159,11 @@ class ConsoleNotifier:
         print("\n" + "-" * 60 + "\n" + strip_html(text) + "\n" + "-" * 60, flush=True)
         self._next_id += 1
         return SendResult(ok=True, message_id=self._next_id - 1)
+
+    def edit(self, message_id: int, text: str) -> SendResult:
+        print("\n" + "-" * 60 + f"\n(edit of message {message_id})\n" + strip_html(text) + "\n" + "-" * 60,
+              flush=True)
+        return SendResult(ok=True, message_id=message_id)
 
 
 def strip_html(text: str) -> str:

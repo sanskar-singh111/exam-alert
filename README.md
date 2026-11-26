@@ -66,20 +66,28 @@ python -m exam_alert --console         :: print alerts here instead of sending t
 - **Timing.** The 21 regions are on one server, so they are checked one at a
   time, about every 43 seconds, each region once every 15 minutes (never a burst
   of requests, and at least 2 seconds between requests to the same server).
-  A new notice is held until every region has been checked once since it was
-  first seen, so the region list is complete. Expect an alert about 15 to 30
-  minutes after RRB posts something.
-- **Batching.** Everything ready in one check cycle goes into as few messages as
-  possible, each under Telegram's 4,096-character limit, at most about one
-  message per second.
+- **Fast alerts.** A new notice is sent as soon as it is found on **any** region,
+  within seconds of that region's check. It doesn't wait for the other regions.
+- **Region list updates.** When the same notice then shows up on more regions,
+  the message you already got is **edited** to update "Appeared on" (no new
+  message). At most one edit per message every 2 minutes, and no edits after
+  3 hours. Regions found after that are still recorded, just not shown. If an
+  edit fails (message deleted, too old, rate limit, no internet), it is logged
+  and skipped; it never causes a second alert.
+- **Batching.** Notices found in the same check go into as few messages as
+  possible, each under Telegram's 4,096-character limit (with room left for the
+  region list to grow), at most about one message per second. Health warnings
+  and the daily check-in are sent as separate messages.
 - **Delivery safety.** A notice is marked as alerted only after Telegram confirms
   the message. If sending fails (no internet, Telegram down), it stays pending
   and is retried every minute until it goes through. Once confirmed, it is never
   sent again.
 - **Health.** If a source fails 5 checks in a row you get **one** warning, and
   **one** "working again" message when it recovers, not a message every cycle.
-- **Daily heartbeat** at 9:00 AM IST: checks run, failures, and notices found in
-  the last 24 hours, so you know it's still alive.
+- **Daily check-in** at 9:00 AM IST: checks run, failures, and notices found in
+  the last 24 hours, so you know it's still alive. If the Mac is asleep or off
+  at 9:00, it is sent when the app is running again (up to 9:00 PM that day) and
+  says it was sent late.
 
 ## 5. Run in the background on a Mac (launchd)
 
@@ -100,6 +108,11 @@ Other commands:
 
 The plist is written to `~/Library/LaunchAgents/com.examalert.monitor.plist`.
 Logs: `logs/app.log` (everything) and `logs/launchd.err.log` (warnings and crashes).
+After sleep, `app.log` has one line like "Resumed after 42 min paused" instead of
+a warning for every check that was missed.
+
+Before changing code or the database, stop it first (`uninstall`), then
+`install` again afterwards.
 
 **Important: it does not run while the Mac is asleep.** Closing the lid or
 letting the Mac go to sleep pauses it completely, so no checks and no alerts
@@ -192,8 +205,9 @@ selector, write a custom adapter (see `exam_alert/adapters/__init__.py`).
 ## Files it writes (all ignored by git)
 
 - `.env`: your bot token and chat ID
-- `data/notices.db`: SQLite database of seen notices, alert status, check
-  history, and queued health messages. Delete it to start over (the next run
+- `data/notices.db`: SQLite database of seen notices, alert status, sent alert
+  messages (kept for editing their region list), check history, and queued
+  health messages. Delete it to start over (the next run
   makes a new baseline).
 - `data/notices.lock`: stops two copies running at once
 - `logs/app.log`: detailed log, rotated at 1 MB, last 5 files kept. The bot
@@ -201,8 +215,9 @@ selector, write a custom adapter (see `exam_alert/adapters/__init__.py`).
 
 ## Known limitations
 
-- Alerts arrive about 15 to 30 minutes after RRB posts, because of the 15-minute
-  interval plus waiting for every region to be checked.
+- Alerts arrive up to about 15 minutes after RRB posts (each region is checked
+  every 15 minutes), plus any time the Mac is asleep. The first region to be
+  checked triggers the alert; the region list then fills in by edits.
 - If the app is killed in the split second after Telegram accepted a message but
   before the database recorded it, or if Telegram delivers a message but the
   reply times out, that message is sent again on the next try. Telegram has no
@@ -210,3 +225,9 @@ selector, write a custom adapter (see `exam_alert/adapters/__init__.py`).
 - RRB titles include the date the notice was last updated, e.g.
   `(07/2026) Exam Results (16-11-2026)`. If RRB adds a document to an existing
   notice and changes that date, it is alerted as new, which is usually what you want.
+- Notices are grouped by exact title. Two regions posting their own update for
+  the same exam on the same day (e.g. both "(05/2024) Document Verification
+  (23-11-2026)") count as one notice, so the second region only appears in the
+  first alert's region list (or not at all after 3 hours).
+- Alerts sent before the fast-alerts update can't be edited; later regions for
+  those are only recorded.

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import sqlite3
 from dataclasses import dataclass
 from datetime import datetime, timedelta
@@ -10,7 +11,7 @@ from typing import Iterable
 
 from .models import Notice, group_key, utc_now
 
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 3
 
 # Alert status of a notice row:
 #   baseline  recorded silently on a source's first check; never alerted
@@ -18,7 +19,8 @@ SCHEMA_VERSION = 2
 #   sent      included in a message Telegram confirmed
 #   merged    same title as a notice that was already sent or baselined, so it
 #             is tracked here but never alerted again (e.g. a national notice
-#             that one more region posted later)
+#             that one more region posted later; its region is added to the
+#             existing Telegram message by an edit, if that is still allowed)
 #   legacy    reported on the console before Telegram existed (phase 1)
 STATUSES = ("baseline", "pending", "sent", "merged", "legacy")
 
@@ -81,6 +83,35 @@ CREATE TABLE IF NOT EXISTS outbox (            -- health/heartbeat messages wait
 """
 
 
+_MIGRATE_TO_V3 = """
+CREATE TABLE IF NOT EXISTS alert_messages (    -- one row per Telegram message that carries notices
+    message_id      INTEGER PRIMARY KEY,
+    header          TEXT NOT NULL,             -- first line, kept as sent
+    group_keys      TEXT NOT NULL,             -- JSON list of the notice titles (group keys) in it
+    sent_at         TEXT NOT NULL,
+    last_text       TEXT NOT NULL,             -- what the message says now (after the last good edit)
+    last_edit_at    TEXT,                      -- last edit attempt, good or failed
+    next_edit_after TEXT,                      -- set after a rate limit
+    edit_count      INTEGER NOT NULL DEFAULT 0,
+    closed          INTEGER NOT NULL DEFAULT 0,  -- 1 = never edit again (permanent failure)
+    last_error      TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_alert_messages_sent ON alert_messages(sent_at)
+"""
+
+
+@dataclass
+class AlertMessage:
+    message_id: int
+    header: str
+    group_keys: list[str]
+    sent_at: datetime
+    last_text: str
+    last_edit_at: datetime | None
+    next_edit_after: datetime | None
+    edit_count: int
+
+
 @dataclass
 class StoredNotice:
     id: int
@@ -132,6 +163,13 @@ class NoticeStore:
                 rows = self.conn.execute("SELECT id, title FROM notices").fetchall()
                 self.conn.executemany("UPDATE notices SET group_key = ? WHERE id = ?",
                                       [(group_key(r["title"]), r["id"]) for r in rows])
+                self.conn.execute("PRAGMA user_version = 2")
+            version = 2
+        if version < 3:
+            with self.conn:
+                for stmt in _MIGRATE_TO_V3.split(";"):
+                    if stmt.strip():
+                        self.conn.execute(stmt)
                 self.conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
 
     def close(self) -> None:
@@ -199,6 +237,62 @@ class NoticeStore:
             self.conn.executemany(
                 "UPDATE notices SET status = ?, alerted_at = ?, message_id = ? WHERE id = ?",
                 [(status, when_s, message_id, i) for i in ids])
+
+    def rows_for_groups(self, keys: Iterable[str]) -> list[StoredNotice]:
+        """Every alerted or merged row with one of these titles (for re-rendering a message)."""
+        keys = list(set(keys))
+        rows: list[StoredNotice] = []
+        for i in range(0, len(keys), 500):
+            chunk = keys[i:i + 500]
+            marks = ",".join("?" * len(chunk))
+            rows += [_stored(r) for r in self.conn.execute(
+                f"SELECT * FROM notices WHERE status IN ('sent', 'merged') AND group_key IN ({marks}) "
+                f"ORDER BY seen_at, id", chunk)]
+        return rows
+
+    # --- Telegram messages that carry notices -----------------------------
+
+    def record_alert_message(self, message_id: int, header: str, group_keys: list[str], text: str,
+                             notice_ids: Iterable[int], when: datetime | None = None) -> None:
+        """After Telegram confirmed a message: mark its rows sent and remember it for edits.
+
+        One transaction, so a notice is never "sent" without its message (or the reverse).
+        """
+        when_s = (when or utc_now()).isoformat()
+        with self.conn:
+            self.conn.executemany(
+                "UPDATE notices SET status = 'sent', alerted_at = ?, message_id = ? WHERE id = ?",
+                [(when_s, message_id, i) for i in notice_ids])
+            self.conn.execute(
+                "INSERT OR REPLACE INTO alert_messages (message_id, header, group_keys, sent_at, last_text) "
+                "VALUES (?, ?, ?, ?, ?)", (message_id, header, json.dumps(group_keys), when_s, text))
+
+    def editable_alert_messages(self, sent_after: datetime) -> list[AlertMessage]:
+        rows = self.conn.execute(
+            "SELECT * FROM alert_messages WHERE closed = 0 AND sent_at > ? ORDER BY sent_at",
+            (sent_after.isoformat(),)).fetchall()
+        dt = lambda v: datetime.fromisoformat(v) if v else None
+        return [AlertMessage(message_id=r["message_id"], header=r["header"],
+                             group_keys=json.loads(r["group_keys"]), sent_at=dt(r["sent_at"]),
+                             last_text=r["last_text"], last_edit_at=dt(r["last_edit_at"]),
+                             next_edit_after=dt(r["next_edit_after"]), edit_count=r["edit_count"])
+                for r in rows]
+
+    def record_edit(self, message_id: int, ok: bool, when: datetime, text: str | None = None,
+                    error: str | None = None, close: bool = False,
+                    next_edit_after: datetime | None = None) -> None:
+        with self.conn:
+            if ok:
+                self.conn.execute(
+                    "UPDATE alert_messages SET last_text = ?, last_edit_at = ?, edit_count = edit_count + 1, "
+                    "next_edit_after = NULL, last_error = NULL WHERE message_id = ?",
+                    (text, when.isoformat(), message_id))
+            else:
+                self.conn.execute(
+                    "UPDATE alert_messages SET last_edit_at = ?, last_error = ?, closed = ?, "
+                    "next_edit_after = ? WHERE message_id = ?",
+                    (when.isoformat(), error, int(close),
+                     next_edit_after.isoformat() if next_edit_after else None, message_id))
 
     # --- per-source state ------------------------------------------------
 
@@ -273,6 +367,10 @@ class NoticeStore:
                            created_at=datetime.fromisoformat(r["created_at"]),
                            wait_for_cycle=bool(r["wait_for_cycle"])) for r in rows]
 
+    def last_heartbeat_at(self) -> datetime | None:
+        row = self.conn.execute("SELECT MAX(created_at) FROM outbox WHERE kind = 'heartbeat'").fetchone()
+        return datetime.fromisoformat(row[0]) if row and row[0] else None
+
     def mark_outbox_sent(self, ids: Iterable[int], message_id: int | None) -> None:
         when = utc_now().isoformat()
         with self.conn:
@@ -299,6 +397,7 @@ class NoticeStore:
         with self.conn:
             self.conn.execute("DELETE FROM checks WHERE checked_at < ?", (cutoff,))
             self.conn.execute("DELETE FROM outbox WHERE sent_at IS NOT NULL AND sent_at < ?", (cutoff,))
+            self.conn.execute("DELETE FROM alert_messages WHERE sent_at < ?", (cutoff,))
 
 
 def _stored(r: sqlite3.Row) -> StoredNotice:

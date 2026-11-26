@@ -5,6 +5,7 @@ from __future__ import annotations
 import logging
 import signal
 import threading
+import time
 from datetime import datetime, timedelta
 
 from apscheduler.executors.pool import ThreadPoolExecutor
@@ -24,6 +25,10 @@ log = logging.getLogger(__name__)
 
 DISPATCH_EVERY_SECONDS = 60
 HEARTBEAT_HOUR_IST = 9
+# The Mac may be asleep at 9:00. The check-in is then sent when it wakes, if that
+# is within this long after 9:00 (APScheduler would otherwise skip it).
+HEARTBEAT_GRACE = timedelta(hours=12)
+SLEEP_GAP_SECONDS = 90   # a jump this big in the clock means the computer was asleep
 
 
 def plan_start_times(sources: list[SourceConfig], last_checked: dict[str, datetime | None],
@@ -53,11 +58,24 @@ def plan_start_times(sources: list[SourceConfig], last_checked: dict[str, dateti
     return starts
 
 
+def heartbeat_due_at_start(store: NoticeStore, now: datetime) -> bool:
+    """True if today's 9:00 check-in was missed (the app wasn't running) and it isn't too late."""
+    today_9 = now.astimezone(IST).replace(hour=HEARTBEAT_HOUR_IST, minute=0, second=0, microsecond=0)
+    if not (today_9 <= now < today_9 + HEARTBEAT_GRACE):
+        return False
+    last = store.last_heartbeat_at()
+    return last is None or last < today_9
+
+
 def heartbeat_text(store: NoticeStore, sources: list[SourceConfig], now: datetime) -> str:
     st = store.stats_since(now - timedelta(hours=24))
     failing = [s.label or s.name for s in sources if s.name in set(store.failing_sources())]
+    local = now.astimezone(IST)
+    late = local.hour > HEARTBEAT_HOUR_IST or (local.hour == HEARTBEAT_HOUR_IST and local.minute >= 5)
     lines = [
-        f"💓 <b>Daily check-in</b>, {now.astimezone(IST):%d %b %Y}",
+        f"💓 <b>Daily check-in</b>, {local:%d %b %Y}"
+        + (f" (sent late at {int(local.strftime('%I'))}:{local:%M %p}; the Mac was asleep or off at 9:00)"
+           if late else ""),
         f"Last 24 h: {st['checks']:,} checks ({st['checks_failed']:,} failed), "
         f"{st['notices_found']} new notice(s) found, {st['notices_alerted']} alerted.",
     ]
@@ -94,22 +112,31 @@ class Runner:
             id="dispatch", name="send alerts")
         self.scheduler.add_job(
             self._heartbeat, CronTrigger(hour=HEARTBEAT_HOUR_IST, minute=0, timezone=IST),
-            id="heartbeat", name="daily heartbeat")
+            id="heartbeat", name="daily heartbeat",
+            misfire_grace_time=int(HEARTBEAT_GRACE.total_seconds()))
+        if heartbeat_due_at_start(self.store, now):
+            log.info("Today's 9:00 check-in was missed; sending it now")
+            self.scheduler.add_job(self._heartbeat, "date", run_date=now + timedelta(seconds=20),
+                                   id="heartbeat-catchup", name="missed daily heartbeat")
 
     # Each job catches everything so one bad run never kills the scheduler.
     def _check(self, src: SourceConfig) -> None:
         try:
-            check_source(src, self.store, self.fetcher)
+            result = check_source(src, self.store, self.fetcher)
         except Exception:
             log.exception("%s: unexpected error during check", src.name)
+            return
+        if result.new:
+            self._dispatch()   # alert (or update the region list) right away, not on the next tick
 
     def _dispatch(self) -> None:
         try:
             report = dispatch(self.store, self.notifier, self.sources)
-            if report.messages_sent or report.failed_messages:
-                log.info("Dispatch: %d message(s) sent, %d notice(s) alerted, %d waiting, %d failed",
-                         report.messages_sent, report.notices_alerted, report.notices_waiting,
-                         report.failed_messages)
+            if report.messages_sent or report.failed_messages or report.edits_made or report.edits_failed:
+                log.info("Dispatch: %d message(s) sent, %d notice(s) alerted, %d failed; "
+                         "%d edit(s) made, %d failed, %d waiting",
+                         report.messages_sent, report.notices_alerted, report.failed_messages,
+                         report.edits_made, report.edits_failed, report.edits_waiting)
         except Exception:
             log.exception("Unexpected error while sending alerts")
 
@@ -140,8 +167,14 @@ class Runner:
         log.info("Running: %d sources, checks staggered across the interval. Press Ctrl+C to stop.",
                  len(self.sources))
         try:
+            last = time.time()
             while not stop.wait(1):   # short waits keep Ctrl+C responsive on Windows
-                pass
+                now = time.time()
+                if now - last > SLEEP_GAP_SECONDS:
+                    # One line instead of APScheduler's "missed by" warning for every job.
+                    log.info("Resumed after %.0f min paused (the computer was probably asleep); "
+                             "skipped checks run on their next turn", (now - last) / 60)
+                last = now
         finally:
             self.scheduler.shutdown(wait=True)
             log.info("Stopped cleanly.")
