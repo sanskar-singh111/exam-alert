@@ -25,8 +25,9 @@ log = logging.getLogger(__name__)
 
 DISPATCH_EVERY_SECONDS = 60
 HEARTBEAT_HOUR_IST = 9
-# The Mac may be asleep at 9:00. The check-in is then sent when it wakes, if that
-# is within this long after 9:00 (APScheduler would otherwise skip it).
+# The app may not be running at 9:00 (computer asleep, server rebooting). The
+# check-in is then sent when it runs again, if that is within this long after
+# 9:00 (APScheduler would otherwise skip it).
 HEARTBEAT_GRACE = timedelta(hours=12)
 SLEEP_GAP_SECONDS = 90   # a jump this big in the clock means the computer was asleep
 
@@ -74,7 +75,7 @@ def heartbeat_text(store: NoticeStore, sources: list[SourceConfig], now: datetim
     late = local.hour > HEARTBEAT_HOUR_IST or (local.hour == HEARTBEAT_HOUR_IST and local.minute >= 5)
     lines = [
         f"💓 <b>Daily check-in</b>, {local:%d %b %Y}"
-        + (f" (sent late at {int(local.strftime('%I'))}:{local:%M %p}; the Mac was asleep or off at 9:00)"
+        + (f" (sent late at {int(local.strftime('%I'))}:{local:%M %p}; the app wasn't running at 9:00)"
            if late else ""),
         f"Last 24 h: {st['checks']:,} checks ({st['checks_failed']:,} failed), "
         f"{st['notices_found']} new notice(s) found, {st['notices_alerted']} alerted.",
