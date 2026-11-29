@@ -6,6 +6,10 @@
          python scripts/get_chat_id.py --save   (also write TELEGRAM_CHAT_ID into .env)
 
 The token itself is never printed.
+
+Only for first-time setup: it reads the bot's incoming messages (getUpdates), so
+don't run it while the bot is running anywhere (e.g. on the Azure VM). It would
+take people's commands away from the running bot.
 """
 
 from __future__ import annotations
@@ -20,7 +24,7 @@ sys.path.insert(0, str(PROJECT_ROOT))
 
 from dotenv import load_dotenv  # noqa: E402
 
-from exam_alert.telegram import TelegramCredentials, TelegramNotifier  # noqa: E402
+from exam_alert.telegram import TelegramNotifier  # noqa: E402
 
 ENV_FILE = PROJECT_ROOT / ".env"
 
@@ -54,7 +58,7 @@ def main() -> int:
         print("TELEGRAM_BOT_TOKEN is missing in .env. Open .env and paste the token from @BotFather.")
         return 2
 
-    bot = TelegramNotifier(TelegramCredentials(token=token, chat_id=""))
+    bot = TelegramNotifier(token)
     try:
         me = bot.call("getMe")
         if not me.get("ok"):

@@ -1,4 +1,4 @@
-"""Continuous running with APScheduler: staggered checks, dispatch, heartbeat."""
+"""Continuous running with APScheduler: staggered checks, dispatch, heartbeat, bot commands."""
 
 from __future__ import annotations
 
@@ -19,7 +19,13 @@ from .engine import check_source
 from .fetcher import Fetcher
 from .models import utc_now
 from .storage import NoticeStore
+from .subscriptions import Access
 from .telegram import Notifier
+
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from .commands import Poller
 
 log = logging.getLogger(__name__)
 
@@ -84,6 +90,9 @@ def heartbeat_text(store: NoticeStore, sources: list[SourceConfig], now: datetim
         lines.append("Currently failing: " + ", ".join(failing))
     else:
         lines.append(f"All {len(sources)} sources are working.")
+    if st["users"]:
+        lines.append(f"Users: {st['users']}" + (f" ({st['users_blocked']} blocked the bot)" if st["users_blocked"] else "")
+                     + f", {st['user_messages']} alert message(s) to them in the last 24 h.")
     return "\n".join(lines)
 
 
@@ -91,8 +100,9 @@ class Runner:
     """Owns the scheduler and runs every job one at a time (SQLite-friendly)."""
 
     def __init__(self, sources: list[SourceConfig], store: NoticeStore, fetcher: Fetcher,
-                 notifier: Notifier):
+                 notifier: Notifier, access: Access, poller: "Poller | None" = None):
         self.sources, self.store, self.fetcher, self.notifier = sources, store, fetcher, notifier
+        self.access, self.poller = access, poller
         self.scheduler = BackgroundScheduler(
             timezone=IST,
             executors={"default": ThreadPoolExecutor(max_workers=1)},
@@ -132,11 +142,11 @@ class Runner:
 
     def _dispatch(self) -> None:
         try:
-            report = dispatch(self.store, self.notifier, self.sources)
+            report = dispatch(self.store, self.notifier, self.sources, self.access)
             if report.messages_sent or report.failed_messages or report.edits_made or report.edits_failed:
-                log.info("Dispatch: %d message(s) sent, %d notice(s) alerted, %d failed; "
+                log.info("Dispatch: %d message(s) sent to %d chat(s), %d notice block(s), %d failed; "
                          "%d edit(s) made, %d failed, %d waiting",
-                         report.messages_sent, report.notices_alerted, report.failed_messages,
+                         report.messages_sent, report.chats, report.notices_alerted, report.failed_messages,
                          report.edits_made, report.edits_failed, report.edits_waiting)
         except Exception:
             log.exception("Unexpected error while sending alerts")
@@ -147,6 +157,9 @@ class Runner:
             self.store.enqueue("heartbeat", detail=heartbeat_text(self.store, self.sources, now),
                                wait_for_cycle=False, when=now)
             self.store.prune_checks()
+            purged = self.store.purge_blocked(days=30)
+            if purged:
+                log.info("Deleted %d user(s) who blocked the bot over 30 days ago", purged)
         except Exception:
             log.exception("Could not build the daily heartbeat")
         self._dispatch()
@@ -165,6 +178,8 @@ class Runner:
 
         self.add_jobs()
         self.scheduler.start()
+        if self.poller:
+            self.poller.start()
         log.info("Running: %d sources, checks staggered across the interval. Press Ctrl+C to stop.",
                  len(self.sources))
         try:
@@ -177,5 +192,7 @@ class Runner:
                              "skipped checks run on their next turn", (now - last) / 60)
                 last = now
         finally:
+            if self.poller:
+                self.poller.stop()
             self.scheduler.shutdown(wait=True)
             log.info("Stopped cleanly.")

@@ -16,10 +16,11 @@ from exam_alert.logging_setup import redact_secret, setup_logging
 from exam_alert.models import utc_now
 from exam_alert.scheduler import heartbeat_text, plan_start_times
 from exam_alert.storage import NoticeStore
-from exam_alert.telegram import TelegramCredentials, TelegramNotifier, load_credentials, redact
+from exam_alert.subscriptions import Access
+from exam_alert.telegram import RateLimiter, TelegramNotifier, load_credentials, redact
 
 from .conftest import FakeFetcher
-from .test_alerts import SOURCES, FakeNotifier
+from .test_alerts import ACCESS, OWNER, SOURCES, FakeNotifier
 
 TOKEN = "123456789:AAEfakeTOKENfakeTOKENfakeTOKENfake123"
 PAGE = b'<ul><li><a href="/a.pdf">Result</a></li></ul>'
@@ -33,7 +34,7 @@ def one_source():
 
 
 def test_one_warning_after_five_failures_and_one_recovery_message(tmp_path, one_source):
-    store = NoticeStore(tmp_path / "n.db")
+    store = NoticeStore(tmp_path / "n.db", owner_chat_id=OWNER)
     fetcher = FakeFetcher({one_source.url: FetchError("HTTP 503")})
     notifier = FakeNotifier()
 
@@ -43,7 +44,7 @@ def test_one_warning_after_five_failures_and_one_recovery_message(tmp_path, one_
 
     for i in range(4):                       # 5th..8th failure
         check_source(one_source, store, fetcher)
-        dispatch(store, notifier, [one_source])
+        dispatch(store, notifier, [one_source], Access(owner=OWNER))
     warnings = [m for m in notifier.sent if "is failing" in m]
     assert len(warnings) == 1
     assert "5 checks in a row" in warnings[0] and "HTTP 503" in warnings[0]
@@ -51,14 +52,14 @@ def test_one_warning_after_five_failures_and_one_recovery_message(tmp_path, one_
     fetcher.pages[one_source.url] = PAGE
     for _ in range(3):
         check_source(one_source, store, fetcher)
-        dispatch(store, notifier, [one_source])
+        dispatch(store, notifier, [one_source], Access(owner=OWNER))
     recovered = [m for m in notifier.sent if "working again" in m]
     assert len(recovered) == 1 and "8 failed checks" in recovered[0]
     assert len(notifier.sent) == 2
 
 
 def test_recovering_before_the_warning_is_sent_sends_nothing(tmp_path, one_source):
-    store = NoticeStore(tmp_path / "n.db")
+    store = NoticeStore(tmp_path / "n.db", owner_chat_id=OWNER)
     fetcher = FakeFetcher({one_source.url: FetchError("timeout")})
     for _ in range(FAILURE_ALERT_THRESHOLD):
         check_source(one_source, store, fetcher)
@@ -68,7 +69,7 @@ def test_recovering_before_the_warning_is_sent_sends_nothing(tmp_path, one_sourc
 
 
 def test_heartbeat_reports_checks_and_failures(tmp_path):
-    store = NoticeStore(tmp_path / "n.db")
+    store = NoticeStore(tmp_path / "n.db", owner_chat_id=OWNER)
     for s in SOURCES:
         store.record_check(s.name, ok=True)
     store.record_check("RRB Patna", ok=False, error="HTTP 503")
@@ -101,14 +102,15 @@ class _Session:
 
 def make_bot(outcomes, sleeps=None):
     session = _Session(outcomes)
-    bot = TelegramNotifier(TelegramCredentials(TOKEN, "42"), session=session,
-                           sleep=(sleeps.append if sleeps is not None else lambda s: None))
+    sleep = sleeps.append if sleeps is not None else lambda s: None
+    bot = TelegramNotifier(TOKEN, session=session, sleep=sleep, limiter=RateLimiter(sleep=lambda s: None),
+                           api_base="http://telegram.invalid")
     return bot, session
 
 
 def test_send_success_returns_message_id_and_disables_previews():
     bot, session = make_bot([_Resp({"ok": True, "result": {"message_id": 7}})])
-    result = bot.send("<b>hi</b>")
+    result = bot.send(42, "<b>hi</b>")
     assert result.ok and result.message_id == 7
     assert session.payloads[0]["parse_mode"] == "HTML"
     assert session.payloads[0]["link_preview_options"] == {"is_disabled": True}
@@ -119,14 +121,14 @@ def test_rate_limit_waits_retry_after_then_resends():
     bot, _ = make_bot([_Resp({"ok": False, "error_code": 429, "description": "Too Many Requests",
                               "parameters": {"retry_after": 3}}, 429),
                        _Resp({"ok": True, "result": {"message_id": 8}})], sleeps)
-    assert bot.send("x").ok
+    assert bot.send(42, "x").ok
     assert 3 in sleeps
 
 
 def test_formatting_rejection_falls_back_to_plain_text():
     bot, session = make_bot([_Resp({"ok": False, "error_code": 400, "description": "can't parse entities"}, 400),
                              _Resp({"ok": True, "result": {"message_id": 9}})])
-    assert bot.send('<b>A</b> <a href="https://x.gov.in/a?b=1&amp;c=2">Open</a>').ok
+    assert bot.send(42, '<b>A</b> <a href="https://x.gov.in/a?b=1&amp;c=2">Open</a>').ok
     plain = session.payloads[1]
     assert "parse_mode" not in plain and plain["text"] == "A Open: https://x.gov.in/a?b=1&c=2"
 
@@ -134,7 +136,7 @@ def test_formatting_rejection_falls_back_to_plain_text():
 def test_network_errors_never_contain_the_token():
     err = requests.exceptions.ConnectionError(f"Max retries exceeded with url: /bot{TOKEN}/sendMessage")
     bot, _ = make_bot([err])
-    result = bot.send("x")
+    result = bot.send(42, "x")
     assert not result.ok and TOKEN not in result.error and "***" in result.error
     assert TOKEN not in repr(bot)
     assert redact(f"see https://api.telegram.org/bot{TOKEN}/getMe", None).count("***") == 1
@@ -219,7 +221,7 @@ def test_phase1_database_is_upgraded_in_place(tmp_path):
         row = store.conn.execute("SELECT status, group_key FROM notices").fetchone()
         assert row["status"] == "baseline" and row["group_key"] == "(07/2026) exam results"
         assert store.is_baselined("RRB Mumbai")
-        assert store.conn.execute("PRAGMA user_version").fetchone()[0] == 3
+        assert store.conn.execute("PRAGMA user_version").fetchone()[0] == 4
         assert store.conn.execute("SELECT COUNT(*) FROM alert_messages").fetchone()[0] == 0
     with NoticeStore(db) as store:            # opening again is a no-op
         assert store.count() == 1
@@ -235,13 +237,13 @@ def test_edit_sends_message_id_and_treats_not_modified_as_success():
         _Resp({"ok": False, "error_code": 429, "description": "Too Many Requests",
                "parameters": {"retry_after": 40}}, 429),
     ])
-    ok = bot.edit(7, "<b>new</b>")
+    ok = bot.edit(42, 7, "<b>new</b>")
     assert ok.ok and ok.message_id == 7
     assert session.payloads[0]["message_id"] == 7 and session.payloads[0]["parse_mode"] == "HTML"
-    assert bot.edit(7, "same").ok
-    gone = bot.edit(7, "x")
+    assert bot.edit(42, 7, "same").ok
+    gone = bot.edit(42, 7, "x")
     assert not gone.ok and gone.permanent
-    limited = bot.edit(7, "x")
+    limited = bot.edit(42, 7, "x")
     assert not limited.ok and not limited.permanent and limited.retry_after == 40
     assert len(session.payloads) == 4          # an edit never retries or sleeps on its own
 
@@ -256,7 +258,7 @@ def _ist(day, hour, minute=0):
 
 def test_missed_checkin_is_sent_at_start_if_today_has_none(tmp_path):
     from exam_alert.scheduler import heartbeat_due_at_start
-    store = NoticeStore(tmp_path / "n.db")
+    store = NoticeStore(tmp_path / "n.db", owner_chat_id=OWNER)
     assert not heartbeat_due_at_start(store, _ist(26, 8, 59))       # not 9:00 yet
     assert heartbeat_due_at_start(store, _ist(26, 10, 15))          # missed today
     store.enqueue("heartbeat", detail="x", wait_for_cycle=False, when=_ist(26, 9, 0))
@@ -267,9 +269,9 @@ def test_missed_checkin_is_sent_at_start_if_today_has_none(tmp_path):
 
 def test_checkin_job_may_run_late_after_sleep_and_says_so(tmp_path):
     from exam_alert.scheduler import HEARTBEAT_GRACE, Runner
-    store = NoticeStore(tmp_path / "n.db")
+    store = NoticeStore(tmp_path / "n.db", owner_chat_id=OWNER)
     store.enqueue("heartbeat", detail="x", wait_for_cycle=False, when=utc_now())   # no catch-up job
-    runner = Runner(SOURCES, store, FakeFetcher({}), FakeNotifier())
+    runner = Runner(SOURCES, store, FakeFetcher({}), FakeNotifier(), ACCESS)
     runner.add_jobs()
     job = runner.scheduler.get_job("heartbeat")
     assert job.misfire_grace_time >= HEARTBEAT_GRACE.total_seconds() >= 6 * 3600
@@ -280,10 +282,10 @@ def test_checkin_job_may_run_late_after_sleep_and_says_so(tmp_path):
 
 def test_new_notice_is_dispatched_right_after_the_check(tmp_path, one_source):
     from exam_alert.scheduler import Runner
-    store = NoticeStore(tmp_path / "n.db")
+    store = NoticeStore(tmp_path / "n.db", owner_chat_id=OWNER)
     fetcher = FakeFetcher({one_source.url: PAGE})
     notifier = FakeNotifier()
-    runner = Runner([one_source], store, fetcher, notifier)
+    runner = Runner([one_source], store, fetcher, notifier, Access(owner=OWNER))
     runner._check(one_source)                    # baseline
     assert notifier.sent == []
     fetcher.pages[one_source.url] = PAGE.replace(b"</ul>", b'<li><a href="/b.pdf">Admit card</a></li></ul>')

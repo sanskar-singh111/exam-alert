@@ -3,6 +3,10 @@
 Watches Indian government exam websites and sends a **Telegram** message when a
 new notice appears (results, answer keys, admit cards, notifications).
 
+The bot is **@ResultPing_bot**. The owner gets every notice plus health messages;
+other people can choose what they get with bot commands (`/follow 06/2024`,
+`/region Mumbai`, ...), see section 5. Who may use it is set by the access mode.
+
 Sources currently configured: all 21 RRB regional pages on the unified portal
 `https://rrb.indianrailways.gov.in/<region>`. The old standalone RRB domains now
 only redirect there or are offline.
@@ -39,6 +43,16 @@ pip install -r requirements.txt
 
    Telegram only keeps unread bot messages for 24 hours. If it says "No messages
    found", send the bot another message and run it again.
+
+   This helper reads the bot's incoming messages, so only use it for first-time
+   setup, never while the bot is running (e.g. on the VM): it would take
+   people's commands away from the running bot.
+5. Optional, who else may use the bot (see section 5):
+
+   ```
+   ACCESS_MODE=private          # private (default) or public
+   ALLOWED_CHAT_IDS=111,222     # private mode: these chats may use it besides you
+   ```
 
 ## 3. Run
 
@@ -91,7 +105,12 @@ python -m exam_alert --console         :: print alerts here instead of sending t
 - **Delivery safety.** A notice is marked as alerted only after Telegram confirms
   the message. If sending fails (no internet, Telegram down), it stays pending
   and is retried every minute until it goes through. Once confirmed, it is never
-  sent again.
+  sent again. All of this is tracked per chat (see section 5).
+- **Telegram limits.** At most one message per chat every 1.1 seconds and 25 per
+  second in total (Telegram allows about 1 and 30). Connections to Telegram idle
+  for over a minute are closed and reopened: Azure silently drops idle outgoing
+  connections after about 4 minutes, which made the first send after a quiet
+  spell hang for 15 seconds.
 - **Health.** If a source fails 5 checks in a row you get **one** warning, and
   **one** "working again" message when it recovers, not a message every cycle.
 - **Daily check-in** at 9:00 AM IST: checks run, failures, and notices found in
@@ -99,7 +118,70 @@ python -m exam_alert --console         :: print alerts here instead of sending t
   at 9:00, it is sent when the app is running again (up to 9:00 PM that day) and
   says it was sent late.
 
-## 5. Deploy on Azure (runs 24/7)
+## 5. Bot commands and who gets what
+
+People talk to the bot in a private chat. Groups and channels are ignored.
+
+| Command | What it does |
+|---|---|
+| `/start` | Welcome and a short how-to |
+| `/help` | All commands |
+| `/follow 06/2024` | Notices for that CEN (up to 20; several at once: `/follow 06/2024 07/2024`). RPF notices number their CENs separately: `/follow RPF 01/2024` |
+| `/unfollow 06/2024` | Stop following it (`/unfollow all`: every CEN) |
+| `/region Mumbai` | Only notices from that region. Case doesn't matter; close misspellings get a suggestion ("Did you mean: Mumbai?"); old names like Bangalore or Trivandrum work. Several: `/region Mumbai, Patna` |
+| `/unregion Mumbai` | Remove a region (`/unregion all`) |
+| `/category pre\|exam\|post` | Only that stage: pre = notifications, applications; exam = admit cards, city intimation; post = answer keys, results. Several: `/category exam post`; `/category all` for every stage |
+| `/all` | Every notice (clears the filters above) |
+| `/list` | What you get now |
+| `/stop` | Deletes everything stored about you and stops all messages |
+
+**Matching.** A notice goes to a person if it matches **all** the filters they
+set: `/follow 06/2024` + `/region Mumbai` = only 06/2024 notices from Mumbai.
+The CEN is read from the title, e.g. `(06/2024) Document Verification (...)`.
+Someone who hasn't set any filter (and hasn't used `/all`) gets nothing yet.
+People only get notices found after they joined.
+
+**The owner** (the chat in `TELEGRAM_CHAT_ID`) always gets every notice, the
+health warnings and the 9:00 check-in, whatever their own filters say. Nobody
+else ever gets health messages. The check-in also counts users and the alert
+messages sent to them.
+
+**Per person, the same rules as before:** each one gets their own message for a
+notice, edited when more of *their* regions show it (at most every 2 minutes, for
+3 hours), then a separate "new region" alert. A row counts as sent to someone
+only after Telegram confirms that message to them; failures are retried, never
+dropped, never sent twice.
+
+**Blocked bot.** If someone blocks the bot, Telegram answers 403: the app stops
+sending to them (nothing piles up for them) and keeps their filters. Writing to
+the bot again unblocks them. Their data is deleted by `/stop`, or automatically
+30 days after they blocked it.
+
+**Access mode** (in `.env`, restart after changing it):
+
+- `ACCESS_MODE=private` (default): only the owner and the chat IDs in
+  `ALLOWED_CHAT_IDS` (comma-separated) can use the bot. Anyone else gets a
+  polite "not open to everyone yet" reply, and nothing about them is stored.
+  Someone removed from the list stops getting alerts.
+- `ACCESS_MODE=public`: anyone can use it.
+
+To let a friend in: ask them to send `/start` to the bot, find their chat ID in
+the log on the VM (`Chat 123456789 is not allowed (private mode)`), add it to
+`ALLOWED_CHAT_IDS`, copy `.env` again and restart (section 6).
+
+**What is stored about a person:** only their chat ID, their filters, when the
+entry was created and last changed, and whether they blocked the bot. No names,
+no usernames, no message text. The log has chat IDs and command names
+(e.g. `Chat 123: /follow`), never what was typed. For each person the database
+also keeps which notices were sent to them and their message IDs (needed for
+edits and to never send twice); `/stop` deletes that too.
+
+**How commands arrive.** The app asks Telegram for new messages with long
+polling (`getUpdates`), so the VM needs no open ports. On the very first start,
+messages sent to the bot before that are skipped rather than answered all at
+once. Only one copy of the bot may poll at a time.
+
+## 6. Deploy on Azure (runs 24/7)
 
 This is where exam-alert runs now. It moved from the Mac on 26 Nov 2026; the Mac
 LaunchAgent was uninstalled. **Run only one copy at a time** (VM, Mac or
@@ -118,7 +200,7 @@ West); Central India and South India are not among them.
 | OS disk | `osdisk-exam-alert` | Premium SSD, 64 GiB (P6) |
 | Public IP | `pip-exam-alert` | Standard, static |
 | Network | `vnet-exam-alert`, `vm-exam-alertVMNic` | private network and network card |
-| Firewall (NSG) | `nsg-exam-alert` | one inbound rule, `allow-ssh-my-ip`: port 22 from your home IP only. Nothing else is open. |
+| Firewall (NSG) | `nsg-exam-alert` | one inbound rule, `allow-ssh-my-ip`: port 22 from your home IP only. Nothing else is open (bot commands arrive by long polling, which needs no open port). |
 | Budget | `exam-alert-monthly` | $5/month on the subscription, email at 50% and 100% of actual cost |
 
 On the VM:
@@ -210,7 +292,7 @@ scripts/azure_allow_my_ip.sh
 It points the firewall rule at your new IP and removes the old one. The app
 keeps running either way; this only affects your SSH access.
 
-### Copy .env (only if you change the token or chat ID)
+### Copy .env (after changing the token, chat ID or access settings)
 
 ```bash
 IP=$(az network public-ip show -g rg-exam-alert -n pip-exam-alert --query ipAddress -o tsv)
@@ -240,9 +322,9 @@ az consumption budget delete --budget-name exam-alert-monthly   # optional
 
 Then remove the deploy key on GitHub (repo Settings → Deploy keys).
 
-## 6. Run in the background on a Mac (launchd)
+## 7. Run in the background on a Mac (launchd)
 
-**Retired:** exam-alert runs on the Azure VM now (section 5) and this
+**Retired:** exam-alert runs on the Azure VM now (section 6) and this
 LaunchAgent was uninstalled. The Mac's `data/notices.db` is a copy from the
 move and is now out of date. Use this section only if you move back, after
 stopping the VM and copying its database here (see "Stop everything" above).
@@ -275,9 +357,9 @@ letting the Mac go to sleep pauses it completely, so no checks and no alerts
 until the Mac wakes up. It also only runs while you are logged in. It resumes
 on its own after wake. To reduce sleeping while plugged in: System Settings →
 Battery (or Energy) → turn on "Prevent automatic sleeping when the display is
-off". A closed lid still sleeps. For 24/7 use, run it on the Azure VM (section 5).
+off". A closed lid still sleeps. For 24/7 use, run it on the Azure VM (section 6).
 
-## 7. Run 24/7 on Windows (Task Scheduler)
+## 8. Run 24/7 on Windows (Task Scheduler)
 
 `run.bat` starts the app and restarts it 60 seconds after any crash. Task
 Scheduler starts `run.bat` when the PC boots, even before you log in.
@@ -336,11 +418,24 @@ A sleeping PC can't check anything. Change these:
 - Optional: in the BIOS/UEFI, enable "Restore on AC power loss" (or similar) so
   the PC turns back on after a power cut.
 
-## 8. Test
+## 9. Test
 
 ```bat
 python -m pytest -q
 ```
+
+The tests never talk to the real Telegram. `tests/fake_telegram.py` is a small
+fake Bot API server (sendMessage, editMessageText, getUpdates, 403 for blocked
+chats); the end-to-end tests run the bot against it, including
+`python -m exam_alert` itself. To try the bot by hand without Telegram:
+
+```bash
+python -m tests.fake_telegram --port 8081      # in one terminal
+TELEGRAM_API_BASE=http://127.0.0.1:8081 TELEGRAM_BOT_TOKEN=123456:fake-token-for-tests \
+  TELEGRAM_CHAT_ID=1 python -m exam_alert --db /tmp/test.db --env-file /dev/null
+```
+
+Never start the real bot on a second computer while the VM runs it.
 
 ## Adding a source
 
@@ -361,10 +456,12 @@ selector, write a custom adapter (see `exam_alert/adapters/__init__.py`).
 ## Files it writes (all ignored by git)
 
 - `.env`: your bot token and chat ID
-- `data/notices.db`: SQLite database of seen notices, alert status, sent alert
-  messages (kept for editing their region list), check history, and queued
-  health messages. Delete it to start over (the next run
-  makes a new baseline).
+- `data/notices.db`: SQLite database of seen notices, the users and their
+  filters, what was sent to which chat, sent alert messages (kept for editing
+  their region list), check history, and queued health messages. Delete it to
+  start over (the next run makes a new baseline). Upgrading from an older
+  version happens on start and keeps everything; earlier alerts count as sent
+  to the owner.
 - `data/notices.lock`: stops two copies running at once
 - `logs/app.log`: detailed log, rotated at 1 MB, last 5 files kept. The bot
   token is always replaced with `***`.
@@ -393,3 +490,8 @@ selector, write a custom adapter (see `exam_alert/adapters/__init__.py`).
   message for those regions.
 - Alerts sent before the fast-alerts update can't be edited; regions that appear
   for them within 3 hours are only recorded.
+- Someone who joins gets only notices found after that. A person filtering by
+  region gets a notice when it first appears on one of *their* regions, even if
+  other regions had it earlier.
+- A title without a CEN in it (rare) never matches `/follow`; use `/region`,
+  `/category` or `/all` for those.

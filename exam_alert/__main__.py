@@ -4,8 +4,11 @@ from __future__ import annotations
 
 import argparse
 import logging
+import os
 import sys
 from pathlib import Path
+
+from dotenv import load_dotenv
 
 from . import PROJECT_ROOT
 from .alerts import DispatchReport, dispatch
@@ -14,8 +17,9 @@ from .engine import CheckResult, run_once
 from .fetcher import Fetcher
 from .lock import SingleInstance
 from .logging_setup import redact_secret, setup_logging
-from .storage import NoticeStore
-from .telegram import ConsoleNotifier, TelegramNotifier, load_credentials
+from .storage import MigrationError, NoticeStore
+from .subscriptions import Access, AccessError
+from .telegram import ConsoleNotifier, RateLimiter, TelegramNotifier, load_credentials
 
 log = logging.getLogger("exam_alert")
 
@@ -67,8 +71,11 @@ def main(argv: list[str] | None = None) -> int:
         log.error("Config error: %s", exc)
         return EXIT_CONFIG
 
+    creds = None
     if args.console:
         notifier = ConsoleNotifier()
+        load_dotenv(args.env_file, override=False)
+        owner_text = os.environ.get("TELEGRAM_CHAT_ID", "").strip() or "0"
     else:
         creds = load_credentials(args.env_file)
         if creds is None:
@@ -76,7 +83,14 @@ def main(argv: list[str] | None = None) -> int:
                       "(see .env.example), or run with --console.", args.env_file)
             return EXIT_CONFIG
         redact_secret(creds.token)
-        notifier = TelegramNotifier(creds)
+        limiter = RateLimiter()   # shared by alerts and command replies
+        notifier = TelegramNotifier(creds.token, limiter=limiter)
+        owner_text = creds.chat_id
+    try:
+        access = Access.from_env(owner=int(owner_text))
+    except ValueError as exc:   # AccessError, or a chat ID that isn't a number
+        log.error("Config error: %s", exc if isinstance(exc, AccessError) else f"TELEGRAM_CHAT_ID: {exc}")
+        return EXIT_CONFIG
 
     lock = SingleInstance(args.db.with_suffix(".lock"))
     if not lock.acquire():
@@ -85,15 +99,32 @@ def main(argv: list[str] | None = None) -> int:
 
     fetcher = Fetcher()
     try:
-        with NoticeStore(args.db) as store:
+        try:
+            store = NoticeStore(args.db, owner_chat_id=access.owner)
+        except MigrationError as exc:
+            log.error("Database upgrade failed: %s", exc)
+            return EXIT_CONFIG
+        with store:
             if args.once:
                 results = run_once(sources, store, fetcher, force=args.force)
-                report = dispatch(store, notifier, sources)
+                report = dispatch(store, notifier, sources, access)
                 print_summary(results, report)
                 checked = [r for r in results if not r.skipped]
                 return 1 if checked and all(r.error for r in checked) else 0
             from .scheduler import Runner
-            Runner(sources, store, fetcher, notifier).run_forever()
+            poller = None
+            if creds is not None:
+                from .commands import CommandHandler, Poller
+                # Its own database connection and HTTP session: it runs on its own thread.
+                command_store = NoticeStore(args.db, owner_chat_id=access.owner)
+                poller = Poller(TelegramNotifier(creds.token, limiter=limiter), command_store,
+                                CommandHandler(command_store, sources, access), access)
+                log.info("Access mode: %s (%d extra chat(s) allowed)", access.mode, len(access.allowed))
+            try:
+                Runner(sources, store, fetcher, notifier, access, poller).run_forever()
+            finally:
+                if poller:
+                    poller.store.close()
     finally:
         lock.release()
     return 0

@@ -30,3 +30,10 @@ class FakeFetcher:
 @pytest.fixture
 def fake_fetcher_cls():
     return FakeFetcher
+
+
+@pytest.fixture(autouse=True)
+def never_the_real_telegram(monkeypatch):
+    """No test may reach api.telegram.org: anything not pointed at a fake goes nowhere."""
+    monkeypatch.setenv("TELEGRAM_API_BASE", "http://127.0.0.1:9")
+    monkeypatch.setattr("exam_alert.telegram.API_BASE", "http://127.0.0.1:9")
