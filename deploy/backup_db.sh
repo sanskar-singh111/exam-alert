@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Daily backup of data/notices.db, run by cron as the app user (see exam-alert.cron).
-# Writes data/backups/notices-YYYY-MM-DD.db.gz and keeps the newest 7.
+# Writes data/backups/notices-YYYY-MM-DD.db.gz (the date in IST) and keeps the newest 7.
 # sqlite3's .backup is safe while the app is running.
 set -euo pipefail
 
@@ -13,7 +13,7 @@ now() { date -u +%Y-%m-%dT%H:%M:%SZ; }
 
 [ -f "$DB" ] || { echo "$(now) backup FAILED: $DB not found" >&2; exit 1; }
 mkdir -p "$DEST"
-name="notices-$(date -u +%Y-%m-%d).db"
+name="notices-$(TZ=Asia/Kolkata date +%Y-%m-%d).db"
 tmp="$DEST/.$name.tmp"
 rm -f "$tmp" "$tmp.gz"
 

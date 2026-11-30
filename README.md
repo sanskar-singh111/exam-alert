@@ -214,7 +214,8 @@ On the VM:
   `examalert`, starts at boot, restarts 30 s after any exit. Output goes to the
   journal; the app also writes `/opt/exam-alert/logs/app.log`.
 - Daily database backup at 03:00 IST (`deploy/backup_db.sh`, cron file
-  `deploy/exam-alert.cron`): `data/backups/notices-YYYY-MM-DD.db.gz`, last 7 kept,
+  `deploy/exam-alert.cron`): `data/backups/notices-YYYY-MM-DD.db.gz` (named by the
+  IST date it was made, e.g. the 03:00 IST backup on 30 Nov is `notices-2026-11-30`), last 7 kept,
   each checked with `PRAGMA integrity_check`. Result lines go to `logs/backup.log`.
 - Security updates install automatically every day. If one needs a reboot
   (e.g. a new kernel), the VM reboots at 03:30 IST and the service starts again.
