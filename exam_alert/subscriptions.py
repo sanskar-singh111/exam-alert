@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import threading
 from dataclasses import dataclass, field
 
 MAX_FOLLOWS = 20
@@ -100,15 +101,57 @@ class AccessError(ValueError):
     pass
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, eq=False)
 class Access:
-    """Who may use the bot. The owner always can, gets every notice, and alone gets health messages."""
+    """Who may use the bot. The owner always can, gets every notice, and alone gets health messages.
+
+    Two lists say who else may: ALLOWED_CHAT_IDS in .env (`allowed`, fixed until a
+    restart) and the owner's /allow and /deny (`granted` / `revoked`, kept in the
+    database and changed while running). One Access object is shared by the command
+    thread and the alert thread, so a change takes effect at once for both.
+    """
     owner: int
     mode: str = "private"                  # private | public
-    allowed: frozenset[int] = frozenset()  # extra chats allowed in private mode
+    allowed: frozenset[int] = frozenset()  # ALLOWED_CHAT_IDS: extra chats allowed in private mode
+    granted: set[int] = field(default_factory=set)   # /allow
+    revoked: set[int] = field(default_factory=set)   # /deny of a chat .env or public mode would let in
+    _lock: threading.Lock = field(default_factory=threading.Lock, repr=False)
 
     def can_use(self, chat_id: int) -> bool:
-        return chat_id == self.owner or self.mode == "public" or chat_id in self.allowed
+        if chat_id == self.owner:
+            return True
+        with self._lock:
+            if chat_id in self.revoked:
+                return False
+            return self.mode == "public" or chat_id in self.allowed or chat_id in self.granted
+
+    def needs_revoke_entry(self, chat_id: int) -> bool:
+        """True if only an explicit 'denied' entry can keep this chat out (.env or public mode lets it in)."""
+        return self.mode == "public" or chat_id in self.allowed
+
+    def load(self, entries: dict[int, bool]) -> None:
+        """Entries from the database: chat ID -> True (/allow) or False (/deny)."""
+        with self._lock:
+            self.granted.clear()
+            self.revoked.clear()
+            for chat, ok in entries.items():
+                (self.granted if ok else self.revoked).add(chat)
+
+    def grant(self, chat_id: int) -> None:
+        with self._lock:
+            self.revoked.discard(chat_id)
+            self.granted.add(chat_id)
+
+    def revoke(self, chat_id: int) -> None:
+        with self._lock:
+            self.granted.discard(chat_id)
+            if self.needs_revoke_entry(chat_id):
+                self.revoked.add(chat_id)
+
+    def allowed_chats(self) -> set[int]:
+        """Chats allowed by name (.env or /allow), minus /deny; never the owner."""
+        with self._lock:
+            return (set(self.allowed) | self.granted) - self.revoked - {self.owner}
 
     @classmethod
     def from_env(cls, owner: int, environ=os.environ) -> "Access":

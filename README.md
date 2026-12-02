@@ -5,7 +5,8 @@ new notice appears (results, answer keys, admit cards, notifications).
 
 The bot is **@ResultPing_bot**. The owner gets every notice plus health messages;
 other people can choose what they get with bot commands (`/follow 06/2024`,
-`/region Mumbai`, ...), see section 5. Who may use it is set by the access mode.
+`/region Mumbai`, ...), see section 5. Who may use it is set by the access mode
+and the owner's `/allow` and `/deny`.
 
 Sources currently configured: all 21 RRB regional pages on the unified portal
 `https://rrb.indianrailways.gov.in/<region>`. The old standalone RRB domains now
@@ -144,7 +145,21 @@ People only get notices found after they joined.
 **The owner** (the chat in `TELEGRAM_CHAT_ID`) always gets every notice, the
 health warnings and the 9:00 check-in, whatever their own filters say. Nobody
 else ever gets health messages. The check-in also counts users and the alert
-messages sent to them.
+messages sent to them (that line is left out while nobody else uses the bot).
+The owner's own `/follow`, `/region`, `/category` and `/stop` never reduce what
+the owner gets; they only change what `/list` shows.
+
+**Owner commands.** Only the owner can use these. For anyone else they behave
+exactly like a command that doesn't exist ("Sorry, I don't know /status"), and
+the log shows them as `(unknown command)`.
+
+| Command | What it does |
+|---|---|
+| `/allow 123456789` | Let that chat use the bot. Works at once, no restart. The person gets a short welcome explaining `/follow`, `/region` and `/all` |
+| `/deny 123456789` | Take access away at once: deletes everything about that chat, the same as their own `/stop`, and nothing more is sent to them (no alerts, no edits). The person isn't told |
+| `/users` | Counts only: people who have used the bot, how many are allowed, how many have active filters, how many blocked the bot. No chat IDs |
+| `/users ids` | The same, plus the chat IDs (allowed ones, and everyone who used the bot with their state) |
+| `/status` | How long the app has been running (and the server), the code version (git commit), checks and failures today (IST), the last alert, the last backup's name and size, the database size and free disk space |
 
 **Per person, the same rules as before:** each one gets their own message for a
 notice, edited when more of *their* regions show it (at most every 2 minutes, for
@@ -159,22 +174,35 @@ the bot again unblocks them. Their data is deleted by `/stop`, or automatically
 
 **Access mode** (in `.env`, restart after changing it):
 
-- `ACCESS_MODE=private` (default): only the owner and the chat IDs in
-  `ALLOWED_CHAT_IDS` (comma-separated) can use the bot. Anyone else gets a
-  polite "not open to everyone yet" reply, and nothing about them is stored.
-  Someone removed from the list stops getting alerts.
-- `ACCESS_MODE=public`: anyone can use it.
+- `ACCESS_MODE=private` (default): only the owner, the chat IDs in
+  `ALLOWED_CHAT_IDS` (comma-separated) and the chats the owner let in with
+  `/allow` can use the bot. Anyone else gets a polite "not open to everyone
+  yet" reply, and nothing about them is stored. Someone removed from the list
+  stops getting alerts.
+- `ACCESS_MODE=public`: anyone can use it (except chats the owner used `/deny` on).
 
-To let a friend in: ask them to send `/start` to the bot, find their chat ID in
-the log on the VM (`Chat 123456789 is not allowed (private mode)`), add it to
-`ALLOWED_CHAT_IDS`, copy `.env` again and restart (section 6).
+Both lists count: `ALLOWED_CHAT_IDS` from `.env` plus the `/allow` list, which
+is kept in the database and survives restarts. `/deny` wins over both: a chat
+in `ALLOWED_CHAT_IDS` that the owner denied stays out until the owner uses
+`/allow` on it again.
+
+To let a friend in: ask them to send `/start` to the bot. You get one message,
+`Access request from chat 123456789. Reply /allow 123456789`. Send that `/allow`
+and they're in. You get at most one request per chat per 24 hours, however
+often they send `/start` (this is only remembered in memory, so a restart can
+let one more through). Other messages from them don't send you a request.
+Nothing about a person who isn't allowed is stored. The log line
+`Chat 123456789 is not allowed (private mode)` is still there too.
 
 **What is stored about a person:** only their chat ID, their filters, when the
 entry was created and last changed, and whether they blocked the bot. No names,
 no usernames, no message text. The log has chat IDs and command names
 (e.g. `Chat 123: /follow`), never what was typed. For each person the database
 also keeps which notices were sent to them and their message IDs (needed for
-edits and to never send twice); `/stop` deletes that too.
+edits and to never send twice); `/stop` deletes that too. For a chat the owner
+used `/allow` on, the database also keeps that chat ID in the allow list. After
+`/deny` nothing is kept, except a "denied" entry when `.env` or public mode
+would otherwise let the chat in.
 
 **How commands arrive.** The app asks Telegram for new messages with long
 polling (`getUpdates`), so the VM needs no open ports. On the very first start,
@@ -428,7 +456,8 @@ python -m pytest -q
 The tests never talk to the real Telegram. `tests/fake_telegram.py` is a small
 fake Bot API server (sendMessage, editMessageText, getUpdates, 403 for blocked
 chats); the end-to-end tests run the bot against it, including
-`python -m exam_alert` itself. To try the bot by hand without Telegram:
+`python -m exam_alert` itself, and the whole access flow: a stranger's `/start`,
+the owner's request message, `/allow`, the welcome, a matching alert, `/deny`. To try the bot by hand without Telegram:
 
 ```bash
 python -m tests.fake_telegram --port 8081      # in one terminal
@@ -457,7 +486,7 @@ selector, write a custom adapter (see `exam_alert/adapters/__init__.py`).
 ## Files it writes (all ignored by git)
 
 - `.env`: your bot token and chat ID
-- `data/notices.db`: SQLite database of seen notices, the users and their
+- `data/notices.db`: SQLite database of seen notices, the owner's `/allow` list, the users and their
   filters, what was sent to which chat, sent alert messages (kept for editing
   their region list), check history, and queued health messages. Delete it to
   start over (the next run makes a new baseline). Upgrading from an older

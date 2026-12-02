@@ -3,6 +3,9 @@
 Only private chats are handled; groups and channels are ignored. Nothing about a
 user is stored except their chat ID, filters, created/updated times and whether
 they blocked the bot. Message text, names and usernames are never stored or logged.
+
+The owner also has /allow, /deny, /users and /status. For anyone else these
+behave exactly like commands that don't exist.
 """
 
 from __future__ import annotations
@@ -12,12 +15,18 @@ import html
 import logging
 import re
 import threading
+import time
 from dataclasses import replace
+from datetime import datetime
+from typing import Callable
 
+from .alerts import IST, fmt_ist
 from .config import SourceConfig
+from .models import utc_now
+from .status import code_version, disk_free, fmt_duration, fmt_size, latest_backup, machine_uptime
 from .storage import NoticeStore
 from .subscriptions import (CATEGORY_LABELS, MAX_FOLLOWS, Access, Filters, parse_category, parse_cen)
-from .telegram import TelegramNotifier
+from .telegram import SendResult, TelegramNotifier
 
 log = logging.getLogger(__name__)
 
@@ -26,6 +35,21 @@ OFFSET_KEY = "updates_offset"
 
 NOT_OPEN = ("Sorry, this bot isn't open to everyone yet. It's in a small private test for now. "
             "Please check back later.")
+
+OWNER_COMMANDS = frozenset({"allow", "deny", "users", "status"})
+ACCESS_REQUEST_EVERY = 24 * 3600   # seconds: at most one access request to the owner per chat
+
+WELCOME_ALLOWED = ("✅ <b>You're in!</b> You can use this bot now. It sends <b>RRB exam notices</b> "
+                   "(results, admit cards, answer keys, ...) as soon as they appear.\n\n"
+                   "Choose what you want:\n"
+                   "/follow 06/2024 — one exam (CEN number)\n"
+                   "/region Mumbai — one region\n"
+                   "/all — everything\n\n"
+                   "/help shows all commands.")
+
+
+def access_request_text(chat_id: int) -> str:
+    return f"Access request from chat <code>{chat_id}</code>. Reply <code>/allow {chat_id}</code>"
 
 # Old or common names people may type for a region.
 REGION_ALIASES = {"bangalore": "bengaluru", "trivandrum": "thiruvananthapuram", "allahabad": "prayagraj",
@@ -43,8 +67,13 @@ def _quote(text: str, limit: int = 30) -> str:
 class CommandHandler:
     """Turns one command from an allowed user into a reply (HTML)."""
 
-    def __init__(self, store: NoticeStore, sources: list[SourceConfig], access: Access):
+    def __init__(self, store: NoticeStore, sources: list[SourceConfig], access: Access,
+                 send: Callable[[int, str], SendResult] | None = None, version: str | None = None,
+                 started_at: datetime | None = None):
         self.store, self.sources, self.access = store, sources, access
+        self.send = send                     # for messages to other chats (the /allow welcome)
+        self.version = version or code_version()
+        self.started_at = started_at or utc_now()
         self.labels = {s.name: s.label or s.name for s in sources}
         self._regions: dict[str, str] = {}      # lower-case label or name -> source name
         for s in sources:
@@ -64,13 +93,19 @@ class CommandHandler:
         parts = text.split(maxsplit=1)
         command = parts[0][1:].split("@", 1)[0].lower()
         args = parts[1].strip() if len(parts) > 1 else ""
-        method = getattr(self, f"cmd_{command}", None) if re.fullmatch(r"[a-z]+", command) else None
+        method = getattr(self, f"cmd_{command}", None) if self.is_known(chat_id, command) else None
         if method is None:
             return f"Sorry, I don't know /{_quote(command, 20)}. Send /help to see what I can do."
         user = self.store.get_user(chat_id)
         if user and user.blocked:              # they wrote to us, so they unblocked the bot
             self.store.save_user(chat_id, user.filters)
         return method(chat_id, args)
+
+    def is_known(self, chat_id: int, command: str) -> bool:
+        """`command` without the slash. Owner commands only exist for the owner."""
+        if not re.fullmatch(r"[a-z]+", command) or not hasattr(self, f"cmd_{command}"):
+            return False
+        return command not in OWNER_COMMANDS or chat_id == self.access.owner
 
     # --- helpers ---------------------------------------------------------
 
@@ -174,7 +209,13 @@ class CommandHandler:
                 "/list — what you get now\n"
                 "/stop — delete everything stored about you and stop all messages\n\n"
                 "A notice reaches you when it matches <b>all</b> the filters you set: "
-                "/follow 06/2024 + /region Mumbai = only 06/2024 notices from Mumbai.")
+                "/follow 06/2024 + /region Mumbai = only 06/2024 notices from Mumbai."
+                + ("\n\n<b>Owner only</b>\n"
+                   "/allow 123456789 — let that chat use the bot (and send it a welcome)\n"
+                   "/deny 123456789 — delete that chat's data and stop all messages to it\n"
+                   "/users — how many people use the bot (/users ids: with chat IDs)\n"
+                   "/status — uptime, version, checks, last alert, backup, disk"
+                   if chat_id == self.access.owner else ""))
 
     def cmd_follow(self, chat_id: int, args: str) -> str:
         if not args:
@@ -295,13 +336,133 @@ class CommandHandler:
                 "and you won't get any more messages.\nSend /start if you ever want to come back.")
 
 
+    # --- owner commands (unknown for everyone else, see is_known) -----------
+
+    def _chat_arg(self, args: str, command: str) -> int | str:
+        """The chat ID in `args`, or a reply explaining what's wrong."""
+        if not re.fullmatch(r"\d{1,15}", args.strip()):
+            return f"Which chat? For example: /{command} 123456789 (the number from the access request)."
+        return int(args)
+
+    def cmd_allow(self, chat_id: int, args: str) -> str:
+        target = self._chat_arg(args, "allow")
+        if isinstance(target, str):
+            return target
+        if target == self.access.owner:
+            return "That's your own chat. The owner can always use the bot."
+        if self.access.can_use(target):
+            return f"Chat {target} can already use the bot."
+        self.store.allow_chat(target)
+        self.access.grant(target)
+        log.info("Owner allowed chat %s", target)
+        head = f"✅ Chat {target} can use the bot now."
+        if self.send is None:
+            return head + " They can send /start to begin."
+        result = self.send(target, WELCOME_ALLOWED)
+        if result.ok:
+            return head + " I sent them a welcome."
+        log.warning("Welcome to chat %s failed: %s", target, result.error)
+        return (head + f" The welcome couldn't be sent ({_quote(result.error or 'unknown error', 80)}); "
+                "they can send /start to begin.")
+
+    def cmd_deny(self, chat_id: int, args: str) -> str:
+        target = self._chat_arg(args, "deny")
+        if isinstance(target, str):
+            return target
+        if target == self.access.owner:
+            return "That's your own chat. The owner can't be denied."
+        could_use = self.access.can_use(target)
+        had_data = self.store.get_user(target) is not None
+        in_env = target in self.access.allowed
+        # Take access away first, so the alert thread stops sending right now, then delete.
+        self.access.revoke(target)
+        self.store.deny_chat(target, keep_entry=self.access.needs_revoke_entry(target))
+        log.info("Owner denied chat %s", target)
+        if not could_use and not had_data:
+            return f"Chat {target} wasn't allowed and nothing was stored about it. It still can't use the bot."
+        reply = (f"✅ Chat {target} is denied. I deleted everything stored about it "
+                 "and it gets no more messages.")
+        if in_env:
+            reply += " It's also in ALLOWED_CHAT_IDS in .env: /deny wins, but you can remove it there too."
+        return reply
+
+    def cmd_users(self, chat_id: int, args: str) -> str:
+        if args.lower() not in ("", "ids"):
+            return "Send /users for the counts, or /users ids to see the chat IDs too."
+        owner = self.access.owner
+        users = [u for u in self.store.users() if u.chat_id != owner]
+        allowed = self.access.allowed_chats()
+        from_env = allowed & set(self.access.allowed)
+        active = [u for u in users if u.filters.active and not u.blocked and self.access.can_use(u.chat_id)]
+        blocked = [u for u in users if u.blocked]
+        if self.access.mode == "public":
+            allowed_line = "Allowed: everyone (public mode)"
+        else:
+            allowed_line = f"Allowed: {len(allowed)} ({len(from_env)} in .env, {len(allowed - from_env)} with /allow)"
+        lines = ["👥 <b>Users</b> (not counting you)",
+                 f"Total: {len(users)} (have used the bot)",
+                 allowed_line,
+                 f"With active filters: {len(active)}",
+                 f"Blocked the bot: {len(blocked)}"]
+        denied = sorted(self.access.revoked)
+        if denied:
+            lines.append(f"Denied (overriding .env or public mode): {len(denied)}")
+        if args.lower() == "ids":
+            def state(u):
+                return "blocked" if u.blocked else "no access" if not self.access.can_use(u.chat_id) \
+                    else "filters" if u.filters.active else "no filters"
+            lines.append("")
+            lines.append("Allowed: " + (", ".join(
+                f"<code>{c}</code> ({'.env' if c in from_env else '/allow'})" for c in sorted(allowed)) or "none"))
+            lines.append("Used the bot: " + (", ".join(
+                f"<code>{u.chat_id}</code> ({state(u)})" for u in users) or "none"))
+            if denied:
+                lines.append("Denied: " + ", ".join(f"<code>{c}</code>" for c in denied))
+        return "\n".join(lines)
+
+    def cmd_status(self, chat_id: int, args: str) -> str:
+        now = utc_now()
+        running = f"Running for {fmt_duration(now - self.started_at)} (since {fmt_ist(self.started_at)})"
+        up = machine_uptime()
+        if up is not None:
+            running += f"; server up {fmt_duration(up)}"
+        today = now.astimezone(IST).replace(hour=0, minute=0, second=0, microsecond=0)
+        checks, failed = self.store.checks_between(today)
+        last = self.store.last_alert_at()
+        lines = ["📊 <b>Status</b>",
+                 running,
+                 f"Code: {html.escape(self.version)}",
+                 f"Today (IST): {checks:,} checks, {failed} failed",
+                 "Last alert: " + (fmt_ist(last) if last else "none yet")]
+        path = self.store.path
+        if path is not None:
+            backup = latest_backup(path.parent / "backups")
+            lines.append(f"Last backup: {html.escape(backup[0])} ({fmt_size(backup[1])})" if backup
+                         else "Last backup: none found")
+            try:
+                size = sum(p.stat().st_size for p in (path, path.with_name(path.name + "-wal")) if p.exists())
+                lines.append(f"Database: {fmt_size(size)}")
+            except OSError:
+                lines.append("Database: size unknown")
+            disk = disk_free(path.parent)
+            if disk:
+                lines.append(f"Disk free: {fmt_size(disk[0])} of {fmt_size(disk[1])}")
+        return "\n".join(lines)
+
+
 class Poller:
     """Receives commands with getUpdates long polling (no open ports needed) on its own thread."""
 
     def __init__(self, client: TelegramNotifier, store: NoticeStore, handler: CommandHandler, access: Access,
-                 poll_timeout: int = POLL_TIMEOUT):
+                 poll_timeout: int = POLL_TIMEOUT, clock: Callable[[], float] = time.monotonic):
         self.client, self.store, self.handler, self.access = client, store, handler, access
         self.poll_timeout = poll_timeout
+        if handler.send is None:            # the /allow welcome goes out on this thread's client
+            handler.send = client.send
+        # chat ID -> when the owner was last told it asked for access. In memory only:
+        # nothing about someone who isn't allowed is ever stored.
+        self._requested: dict[int, float] = {}
+        self._clock = clock
         self.stop_event = threading.Event()
         self._thread: threading.Thread | None = None
 
@@ -367,12 +528,32 @@ class Poller:
         text = msg.get("text") or ""
         command = text.split(maxsplit=1)[0].split("@", 1)[0].lower() if text.startswith("/") else "(text)"
         if not self.access.can_use(chat_id):
-            log.info("Chat %s is not allowed (private mode); sent the 'not open yet' reply", chat_id)
-            reply = NOT_OPEN
-        else:
-            reply = self.handler.handle(chat_id, text)
-            known = command == "(text)" or hasattr(self.handler, f"cmd_{command[1:]}")
-            log.info("Chat %s: %s", chat_id, command if known else "(unknown command)")
-        result = self.client.send(chat_id, reply)
+            log.info("Chat %s is not allowed (%s); sent the 'not open yet' reply", chat_id,
+                     "private mode" if self.access.mode == "private" else "denied")
+            self._reply(chat_id, NOT_OPEN)
+            if command == "/start":
+                self._access_request(chat_id)
+            return
+        reply = self.handler.handle(chat_id, text)
+        known = command == "(text)" or self.handler.is_known(chat_id, command[1:])
+        log.info("Chat %s: %s", chat_id, command if known else "(unknown command)")
+        self._reply(chat_id, reply)
+
+    def _reply(self, chat_id: int, text: str) -> None:
+        result = self.client.send(chat_id, text)
         if not result.ok:
             log.warning("Reply to chat %s failed: %s", chat_id, result.error)
+
+    def _access_request(self, chat_id: int) -> None:
+        """Tell the owner someone wants in: once per chat per 24 hours."""
+        now = self._clock()
+        self._requested = {c: t for c, t in self._requested.items() if now - t < ACCESS_REQUEST_EVERY}
+        if chat_id in self._requested:
+            log.info("Chat %s asked again; the owner was already told in the last 24 h", chat_id)
+            return
+        result = self.client.send(self.access.owner, access_request_text(chat_id))
+        if result.ok:
+            self._requested[chat_id] = now
+            log.info("Access request from chat %s sent to the owner", chat_id)
+        else:
+            log.warning("Access request from chat %s could not be sent to the owner: %s", chat_id, result.error)

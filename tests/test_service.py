@@ -15,7 +15,7 @@ from exam_alert.lock import SingleInstance
 from exam_alert.logging_setup import redact_secret, setup_logging
 from exam_alert.models import utc_now
 from exam_alert.scheduler import heartbeat_text, plan_start_times
-from exam_alert.storage import NoticeStore
+from exam_alert.storage import SCHEMA_VERSION, NoticeStore
 from exam_alert.subscriptions import Access
 from exam_alert.telegram import RateLimiter, TelegramNotifier, load_credentials, redact
 
@@ -221,7 +221,7 @@ def test_phase1_database_is_upgraded_in_place(tmp_path):
         row = store.conn.execute("SELECT status, group_key FROM notices").fetchone()
         assert row["status"] == "baseline" and row["group_key"] == "(07/2026) exam results"
         assert store.is_baselined("RRB Mumbai")
-        assert store.conn.execute("PRAGMA user_version").fetchone()[0] == 4
+        assert store.conn.execute("PRAGMA user_version").fetchone()[0] == SCHEMA_VERSION
         assert store.conn.execute("SELECT COUNT(*) FROM alert_messages").fetchone()[0] == 0
     with NoticeStore(db) as store:            # opening again is a no-op
         assert store.count() == 1

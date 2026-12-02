@@ -2,7 +2,7 @@
 
 import pytest
 
-from exam_alert.commands import NOT_OPEN, OFFSET_KEY, CommandHandler, Poller
+from exam_alert.commands import NOT_OPEN, OFFSET_KEY, CommandHandler, Poller, access_request_text
 from exam_alert.models import Notice, utc_now
 from exam_alert.storage import NoticeStore
 from exam_alert.subscriptions import MAX_FOLLOWS, Access, Filters
@@ -203,7 +203,7 @@ def test_private_mode_refuses_strangers_and_stores_nothing(store):
     poller = make_poller(store, client)
     poller.poll_once()
     poller.poll_once()
-    assert [t for _, t in client.replies] == [NOT_OPEN, NOT_OPEN]
+    assert client.replies == [(STRANGER, NOT_OPEN), (OWNER, access_request_text(STRANGER)), (STRANGER, NOT_OPEN)]
     assert store.get_user(STRANGER) is None
 
 

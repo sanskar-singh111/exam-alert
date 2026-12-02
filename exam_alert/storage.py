@@ -13,7 +13,7 @@ from typing import Callable, Iterable
 from .models import Notice, group_key, utc_now
 from .subscriptions import Filters
 
-SCHEMA_VERSION = 4
+SCHEMA_VERSION = 5
 
 # Status of a notice row (one row = one title + link on one region's page):
 #   baseline  recorded silently on a source's first check; never alerted
@@ -160,6 +160,15 @@ UPDATE notices SET status = 'silent' WHERE status = 'merged' AND message_id IS N
 UPDATE notices SET status = 'done' WHERE status IN ('sent', 'merged')
 """
 
+# v5: the owner's /allow and /deny, so access can change without editing .env and restarting.
+_MIGRATE_TO_V5 = """
+CREATE TABLE IF NOT EXISTS access_list (       -- one row per chat the owner allowed or denied
+    chat_id     INTEGER PRIMARY KEY,
+    allowed     INTEGER NOT NULL,              -- 1 = /allow; 0 = /deny of a chat .env would let in
+    changed_at  TEXT    NOT NULL
+)
+"""
+
 
 class MigrationError(RuntimeError):
     pass
@@ -227,8 +236,9 @@ def _dt(v: str | None) -> datetime | None:
 class NoticeStore:
     def __init__(self, path: Path | str, owner_chat_id: int | None = None):
         """`owner_chat_id` is needed once, to upgrade a database from before per-user alerts."""
-        if str(path) != ":memory:":
-            Path(path).parent.mkdir(parents=True, exist_ok=True)
+        self.path = None if str(path) == ":memory:" else Path(path)   # for /status
+        if self.path is not None:
+            self.path.parent.mkdir(parents=True, exist_ok=True)
         # The scheduler runs jobs one at a time, but not on the thread that opened
         # the connection. The command poller has its own connection.
         self.conn = sqlite3.connect(str(path), check_same_thread=False, timeout=30)
@@ -267,6 +277,11 @@ class NoticeStore:
                 for stmt in _MIGRATE_TO_V4.split(";"):
                     if stmt.strip():
                         self.conn.execute(stmt, {"owner": self.owner} if ":owner" in stmt else {})
+                self.conn.execute("PRAGMA user_version = 4")
+            version = 4
+        if version < 5:
+            with self._tx():
+                self.conn.execute(_MIGRATE_TO_V5)
                 self.conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
 
     @contextmanager
@@ -502,6 +517,35 @@ class NoticeStore:
         self.conn.execute("DELETE FROM deliveries WHERE chat_id = ?", (chat_id,))
         self.conn.execute("DELETE FROM alert_messages WHERE chat_id = ?", (chat_id,))
 
+    # --- the owner's /allow and /deny ------------------------------------
+
+    def access_entries(self) -> dict[int, bool]:
+        """chat ID -> True (allowed with /allow) or False (denied with /deny, overriding .env)."""
+        return {r[0]: bool(r[1]) for r in self.conn.execute("SELECT chat_id, allowed FROM access_list")}
+
+    def allow_chat(self, chat_id: int, when: datetime | None = None) -> None:
+        with self._tx():
+            self.conn.execute(
+                "INSERT INTO access_list (chat_id, allowed, changed_at) VALUES (?, 1, ?) "
+                "ON CONFLICT(chat_id) DO UPDATE SET allowed = 1, changed_at = excluded.changed_at",
+                (chat_id, (when or utc_now()).isoformat()))
+
+    def deny_chat(self, chat_id: int, keep_entry: bool, when: datetime | None = None) -> None:
+        """Delete everything about this chat (like /stop) and take away its access, in one transaction.
+
+        `keep_entry`: store a 'denied' row, needed only when .env or public mode would
+        otherwise let the chat in. Otherwise nothing at all is kept about it.
+        """
+        with self._tx():
+            self._delete_chat(chat_id)
+            if keep_entry:
+                self.conn.execute(
+                    "INSERT INTO access_list (chat_id, allowed, changed_at) VALUES (?, 0, ?) "
+                    "ON CONFLICT(chat_id) DO UPDATE SET allowed = 0, changed_at = excluded.changed_at",
+                    (chat_id, (when or utc_now()).isoformat()))
+            else:
+                self.conn.execute("DELETE FROM access_list WHERE chat_id = ?", (chat_id,))
+
     def mark_blocked(self, chat_id: int, when: datetime | None = None) -> None:
         """Telegram said 403: stop sending to them. Their filters are kept (until /stop or 30 days)."""
         with self._tx():
@@ -637,6 +681,18 @@ class NoticeStore:
         return {"checks": checks[0], "checks_ok": checks[1], "checks_failed": checks[0] - checks[1],
                 "notices_found": found, "notices_alerted": alerted,
                 "users": users[0], "users_blocked": users[1], "user_messages": to_users}
+
+    def checks_between(self, start: datetime, end: datetime | None = None) -> tuple[int, int]:
+        """(checks, failed checks) from `start` on."""
+        row = self.conn.execute(
+            "SELECT COUNT(*), COALESCE(SUM(ok = 0), 0) FROM checks WHERE checked_at >= ? AND checked_at < ?",
+            (start.isoformat(), (end or utc_now() + timedelta(days=1)).isoformat())).fetchone()
+        return row[0], row[1]
+
+    def last_alert_at(self) -> datetime | None:
+        """When the newest notice alert was confirmed by Telegram (any chat)."""
+        row = self.conn.execute("SELECT MAX(delivered_at) FROM deliveries WHERE state = 'sent'").fetchone()
+        return _dt(row[0]) if row else None
 
     def prune_checks(self, keep_days: int = 30) -> None:
         cutoff = (utc_now() - timedelta(days=keep_days)).isoformat()

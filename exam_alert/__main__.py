@@ -104,6 +104,7 @@ def main(argv: list[str] | None = None) -> int:
         except MigrationError as exc:
             log.error("Database upgrade failed: %s", exc)
             return EXIT_CONFIG
+        access.load(store.access_entries())   # the owner's /allow and /deny
         with store:
             if args.once:
                 results = run_once(sources, store, fetcher, force=args.force)
@@ -119,7 +120,9 @@ def main(argv: list[str] | None = None) -> int:
                 command_store = NoticeStore(args.db, owner_chat_id=access.owner)
                 poller = Poller(TelegramNotifier(creds.token, limiter=limiter), command_store,
                                 CommandHandler(command_store, sources, access), access)
-                log.info("Access mode: %s (%d extra chat(s) allowed)", access.mode, len(access.allowed))
+                log.info("Access mode: %s (%d chat(s) in .env, %d with /allow, %d denied); code %s",
+                         access.mode, len(access.allowed), len(access.granted), len(access.revoked),
+                         poller.handler.version)
             try:
                 Runner(sources, store, fetcher, notifier, access, poller).run_forever()
             finally:

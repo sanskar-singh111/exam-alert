@@ -8,7 +8,7 @@ import pytest
 
 from exam_alert.alerts import dispatch, render_alert
 from exam_alert.models import Notice, group_key, notice_hash, utc_now
-from exam_alert.storage import MigrationError, NoticeStore
+from exam_alert.storage import SCHEMA_VERSION, MigrationError, NoticeStore
 from exam_alert.subscriptions import Access, Filters
 
 from .test_alerts import OWNER, SOURCES, FakeNotifier, url_for
@@ -68,7 +68,7 @@ def test_migration_keeps_every_row_and_makes_history_the_owners(tmp_path):
     before = table_counts(db)
 
     with NoticeStore(db, owner_chat_id=OWNER) as s:
-        assert s.conn.execute("PRAGMA user_version").fetchone()[0] == 4
+        assert s.conn.execute("PRAGMA user_version").fetchone()[0] == SCHEMA_VERSION
         assert table_counts(db) == before
         statuses = dict(s.conn.execute("SELECT title || ' @' || source, status FROM notices").fetchall())
         assert statuses["(05/2024) Selection List (01-11-2026) @RRB Mumbai"] == "baseline"
@@ -134,4 +134,4 @@ def test_migration_needs_the_owner_and_changes_nothing_without_it(tmp_path):
 
 def test_fresh_database_needs_no_owner(tmp_path):
     with NoticeStore(tmp_path / "new.db") as s:
-        assert s.conn.execute("PRAGMA user_version").fetchone()[0] == 4
+        assert s.conn.execute("PRAGMA user_version").fetchone()[0] == SCHEMA_VERSION
