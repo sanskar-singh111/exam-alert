@@ -277,6 +277,19 @@ def test_users_shows_counts_and_ids_only_when_asked(bot, store, access):
 
 # --- /status --------------------------------------------------------------
 
+def test_today_ist_counts_checks_from_midnight_ist(store):
+    """Midnight IST is 18:30 UTC the day before; checks after it count, whatever the clock says now."""
+    from datetime import datetime, timezone
+    from exam_alert.alerts import IST
+    utc = timezone.utc
+    store.record_check("RRB Mumbai", ok=True, when=datetime(2026, 12, 10, 18, 0, tzinfo=utc))   # 23:30 IST, 10 Dec
+    store.record_check("RRB Mumbai", ok=True, when=datetime(2026, 12, 10, 20, 0, tzinfo=utc))   # 01:30 IST, 11 Dec
+    store.record_check("RRB Patna", ok=False, error="timeout",
+                       when=datetime(2026, 12, 11, 2, 0, tzinfo=utc))                        # 07:30 IST, 11 Dec
+    midnight_ist = datetime(2026, 12, 11, tzinfo=IST)
+    assert store.checks_between(midnight_ist, datetime(2026, 12, 12, tzinfo=IST)) == (2, 1)
+
+
 def test_status_has_everything_the_owner_needs(bot, store, tmp_path):
     backups = tmp_path / "backups"
     backups.mkdir()

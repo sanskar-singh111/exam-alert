@@ -6,7 +6,7 @@ import json
 import sqlite3
 from contextlib import contextmanager
 from dataclasses import dataclass
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Callable, Iterable
 
@@ -231,6 +231,14 @@ class HealthChange:
 
 def _dt(v: str | None) -> datetime | None:
     return datetime.fromisoformat(v) if v else None
+
+
+def _utc_iso(dt: datetime) -> str:
+    """A time as stored (ISO-8601 UTC), so string comparisons with stored times are correct.
+
+    A time in another zone (e.g. midnight IST) would otherwise compare by its local digits.
+    """
+    return dt.astimezone(timezone.utc).isoformat()
 
 
 class NoticeStore:
@@ -458,7 +466,7 @@ class NoticeStore:
         rows = self.conn.execute(
             "SELECT m.* FROM alert_messages m LEFT JOIN users u ON u.chat_id = m.chat_id "
             "WHERE m.closed = 0 AND m.sent_at > ? AND COALESCE(u.blocked, 0) = 0 ORDER BY m.sent_at",
-            (sent_after.isoformat(),)).fetchall()
+            (_utc_iso(sent_after),)).fetchall()
         return [AlertMessage(chat_id=r["chat_id"], message_id=r["message_id"], header=r["header"],
                              group_keys=json.loads(r["group_keys"]), sent_at=_dt(r["sent_at"]),
                              last_text=r["last_text"], last_edit_at=_dt(r["last_edit_at"]),
@@ -663,7 +671,7 @@ class NoticeStore:
     # --- stats for the heartbeat -----------------------------------------
 
     def stats_since(self, since: datetime) -> dict[str, int]:
-        s = since.isoformat()
+        s = _utc_iso(since)
         checks = self.conn.execute(
             "SELECT COUNT(*), COALESCE(SUM(ok), 0) FROM checks WHERE checked_at >= ?", (s,)).fetchone()
         found = self.conn.execute(
@@ -686,7 +694,7 @@ class NoticeStore:
         """(checks, failed checks) from `start` on."""
         row = self.conn.execute(
             "SELECT COUNT(*), COALESCE(SUM(ok = 0), 0) FROM checks WHERE checked_at >= ? AND checked_at < ?",
-            (start.isoformat(), (end or utc_now() + timedelta(days=1)).isoformat())).fetchone()
+            (_utc_iso(start), _utc_iso(end or utc_now() + timedelta(days=1)))).fetchone()
         return row[0], row[1]
 
     def last_alert_at(self) -> datetime | None:
