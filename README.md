@@ -3,14 +3,49 @@
 Watches Indian government exam websites and sends a **Telegram** message when a
 new notice appears (results, answer keys, admit cards, notifications).
 
-The bot is **@ResultPing_bot**. The owner gets every notice plus health messages;
-other people can choose what they get with bot commands (`/follow 06/2024`,
-`/region Mumbai`, ...), see section 5. Who may use it is set by the access mode
-and the owner's `/allow` and `/deny`.
+The owner of the bot gets every notice plus health messages; other people can
+choose what they get with bot commands (`/follow 06/2024`, `/region Mumbai`,
+...), see section 5. Who may use it is set by the access mode and the owner's
+`/allow` and `/deny`.
 
 Sources currently configured: all 21 RRB regional pages on the unified portal
 `https://rrb.indianrailways.gov.in/<region>`. The old standalone RRB domains now
 only redirect there or are offline.
+
+## How it works / what you need
+
+**How it works.** Each source in `sources.yaml` is a web page with a list of
+notices. The app fetches every page on a schedule (each RRB region every 15
+minutes), picks out the notices with a CSS selector, and compares them with a
+SQLite database of notices it has already seen. A new notice is sent to Telegram
+at once and marked as alerted only after Telegram confirms delivery. Bot
+commands arrive by long polling, so the app needs no open ports and no web
+server.
+
+**What you need:**
+
+- Python 3.11 or newer
+- Your own Telegram bot: create one with [@BotFather](https://t.me/BotFather)
+  and keep its token (section 2)
+- A computer that stays on: a small Linux server (section 6), a Mac (section 7)
+  or a Windows PC (section 8). Only one copy may run at a time.
+
+## Results
+
+Measured on an Azure VM from 26 Nov to 11 Dec 2026:
+
+| | |
+|---|---|
+| Time running | 14.6 days |
+| Checks | 29,395, none failed |
+| Crashes | 0 |
+| Notices alerted | 103, with 0 duplicates and 0 lost messages |
+| Detection to delivery | median 0.89 s from finding a notice to Telegram confirming the message |
+| Automated tests | 157, all passing |
+
+The time from RRB posting a notice to the app finding it isn't recorded. While
+the app is running it is at most about one check interval (15 minutes, see
+"Known limitations").
 
 ## 1. Setup (Windows, Python 3.11+)
 
@@ -46,7 +81,7 @@ pip install -r requirements.txt
    found", send the bot another message and run it again.
 
    This helper reads the bot's incoming messages, so only use it for first-time
-   setup, never while the bot is running (e.g. on the VM): it would take
+   setup, never while the bot is running (e.g. on a server): it would take
    people's commands away from the running bot.
 5. Optional, who else may use the bot (see section 5):
 
@@ -205,39 +240,44 @@ used `/allow` on, the database also keeps that chat ID in the allow list. After
 would otherwise let the chat in.
 
 **How commands arrive.** The app asks Telegram for new messages with long
-polling (`getUpdates`), so the VM needs no open ports. On the very first start,
+polling (`getUpdates`), so the server needs no open ports. On the very first start,
 messages sent to the bot before that are skipped rather than answered all at
 once. Only one copy of the bot may poll at a time.
 
-## 6. Deploy on Azure (runs 24/7)
+## 6. Deploy on a Linux server (runs 24/7)
 
-This is where exam-alert runs now. It moved from the Mac on 26 Nov 2026; the Mac
-LaunchAgent was uninstalled. **Run only one copy at a time** (VM, Mac or
-Windows), or the same notice is alerted twice.
+For 24/7 alerts, run it on a small always-on Linux server. `deploy/server_setup.sh`
+works on any Ubuntu 24.04 LTS server; the helper scripts in `scripts/` assume an
+Azure VM (see "Example: Azure" below). **Run only one copy at a time** (server,
+Mac or Windows), or the same notice is alerted twice.
 
-### What was created
+### Set up the server
 
-Everything is in one resource group, `rg-exam-alert`, in **India South Central
-(Hyderabad)**. The Azure for Students subscription only allows a few regions
-(UAE North, Korea Central, India South Central, Indonesia Central, Malaysia
-West); Central India and South India are not among them.
+1. Create an Ubuntu 24.04 LTS server with SSH key login only (passwords
+   disabled). Allow inbound port 22 from your own IP only; nothing else needs to
+   be open, because bot commands arrive by long polling.
+2. On the server, get the code and run the setup (as root, safe to run again):
 
-| Resource | Name | Details |
-|---|---|---|
-| Virtual machine | `vm-exam-alert` | Standard_B2ats_v2 (2 vCPU, 1 GiB RAM), Ubuntu 24.04 LTS, SSH key login only (passwords disabled), auto-shutdown off |
-| OS disk | `osdisk-exam-alert` | Premium SSD, 64 GiB (P6) |
-| Public IP | `pip-exam-alert` | Standard, static |
-| Network | `vnet-exam-alert`, `vm-exam-alertVMNic` | private network and network card |
-| Firewall (NSG) | `nsg-exam-alert` | one inbound rule, `allow-ssh-my-ip`: port 22 from your home IP only. Nothing else is open (bot commands arrive by long polling, which needs no open port). |
-| Budget | `exam-alert-monthly` | $5/month on the subscription, email at 50% and 100% of actual cost |
+   ```bash
+   git clone https://github.com/YOU/exam-alert.git
+   cd exam-alert
+   sudo REPO=https://github.com/YOU/exam-alert.git bash deploy/server_setup.sh
+   ```
 
-On the VM:
+   `REPO` is the repository the server installs and later updates from. For a
+   public repository use its HTTPS URL as above. For a private one use its SSH
+   URL (`git@github.com:YOU/exam-alert.git`): the first run then prints a key
+   and stops; add it on GitHub (repo Settings → Deploy keys, **without** write
+   access) and run the script again.
+3. Copy your `.env` to the server with the command in "Copy .env" below; it also
+   starts the service.
+
+### What the setup does
 
 - App in `/opt/exam-alert` (a git clone), owned by the user `examalert`
   (no login, no sudo). Its venv is in `/opt/exam-alert/venv`.
 - `.env` is `/opt/exam-alert/.env`, mode 600, owned by `examalert`.
-- The code comes from GitHub with a **read-only deploy key** (GitHub → repo
-  Settings → Deploy keys → `azure-vm-exam-alert`), so updates are `git pull`.
+- Updates are a `git pull` from `REPO` (see "Update the code on the server").
 - systemd service `exam-alert` (`deploy/exam-alert.service`): runs as
   `examalert`, starts at boot, restarts 30 s after any exit. Output goes to the
   journal; the app also writes `/opt/exam-alert/logs/app.log`.
@@ -246,16 +286,35 @@ On the VM:
   IST date it was made, e.g. the 03:00 IST backup on 30 Nov is `notices-2026-11-30`), last 7 kept,
   each checked with `PRAGMA integrity_check`. Result lines go to `logs/backup.log`.
 - Security updates install automatically every day. If one needs a reboot
-  (e.g. a new kernel), the VM reboots at 03:30 IST and the service starts again.
+  (e.g. a new kernel), the server reboots at 03:30 IST and the service starts again.
 - 1 GiB swap file, journal capped at 200 MB.
-- The server clock is UTC. Alerts and the 9:00 check-in use IST as before;
-  `app.log` times are UTC; `scripts/vm_status.sh` shows log times in IST.
+- The backup and reboot times assume the server clock is UTC (the default on
+  cloud images). Alerts and the 9:00 check-in always use IST; `app.log` times
+  are UTC; `scripts/vm_status.sh` shows log times in IST.
 
-`deploy/server_setup.sh` does all of the server setup and can be run again safely.
+### Example: Azure
 
-### Costs (checked 26 Nov 2026)
+The helper scripts (`scripts/deploy.sh`, `scripts/vm_status.sh`,
+`scripts/azure_allow_my_ip.sh`) use the Azure CLI (`az login`) and the resource
+names below, which are set in `scripts/azure_env.sh`. If yours differ, change
+them there. The SSH key is `~/.ssh/exam_alert_azure` unless you set
+`EXAM_ALERT_SSH_KEY`.
 
-Azure for Students: $100 credit for 12 months, no card. Azure can't charge you
+Everything is in one resource group, `rg-exam-alert`. Azure for Students
+subscriptions only allow a few regions; pick one your subscription offers.
+
+| Resource | Name | Details |
+|---|---|---|
+| Virtual machine | `vm-exam-alert` | Standard_B2ats_v2 (2 vCPU, 1 GiB RAM), Ubuntu 24.04 LTS, admin user `azureuser`, SSH key login only (passwords disabled), auto-shutdown off |
+| OS disk | `osdisk-exam-alert` | Premium SSD, 64 GiB (P6) |
+| Public IP | `pip-exam-alert` | Standard, static |
+| Network | `vnet-exam-alert`, `vm-exam-alertVMNic` | private network and network card |
+| Firewall (NSG) | `nsg-exam-alert` | one inbound rule, `allow-ssh-my-ip`: port 22 from your IP only. Nothing else is open. |
+| Budget | `exam-alert-monthly` | $5/month on the subscription, email at 50% and 100% of actual cost (optional) |
+
+### Costs on Azure for Students (checked 26 Nov 2026)
+
+Azure for Students gives $100 credit for 12 months, no card. Azure can't charge
 anything beyond the credit; if the credit runs out, the subscription is disabled.
 
 | Item | Free amount (first 12 months) | Monthly cost |
@@ -277,59 +336,78 @@ Check the spend: Azure portal → **Cost Management** → Cost analysis, and the
 portal's **Education** page for remaining credit. Free-service usage shows up a
 day or two after use.
 
-### Update the code on the VM
+### Update the code on the server
+
+The server pulls from `REPO`, not from your computer, so push your commits first.
+On Azure:
 
 ```bash
-git push                    # the VM pulls from GitHub, not from this Mac
+git push
 scripts/deploy.sh           # git pull, pip install -r requirements.txt, restart, show the log
 ```
 
 `deploy.sh` also installs a changed `deploy/exam-alert.service` or
-`deploy/exam-alert.cron`. Changes to `.env` are not in git: copy the file again
-(see "Copy .env" below) and restart.
+`deploy/exam-alert.cron`. On any other server, log in and run:
+
+```bash
+sudo -u examalert -H git -C /opt/exam-alert pull --ff-only
+sudo -u examalert -H /opt/exam-alert/venv/bin/pip install -q -r /opt/exam-alert/requirements.txt
+sudo systemctl restart exam-alert
+```
+
+Changes to `.env` are not in git: copy the file again (see "Copy .env" below).
 
 ### Check status
+
+On Azure:
 
 ```bash
 scripts/vm_status.sh        # service state, uptime, disk, last backup, last 30 log lines
 scripts/vm_status.sh 200    # more log lines
 ```
 
-Log in yourself:
+On the server itself:
 
 ```bash
-ssh -i ~/.ssh/exam_alert_azure azureuser@<VM IP>
 sudo journalctl -u exam-alert -f                 # follow the log (UTC times)
 sudo tail -f /opt/exam-alert/logs/app.log        # the app's own log
 sudo systemctl restart exam-alert                # restart
 ```
 
-Get the VM IP with
+On Azure, log in with `ssh -i ~/.ssh/exam_alert_azure azureuser@<VM IP>`. Get
+the VM IP with
 `az network public-ip show -g rg-exam-alert -n pip-exam-alert --query ipAddress -o tsv`.
 The helper scripts look it up themselves (they need `az login`; or set
 `EXAM_ALERT_HOST=<VM IP>`).
 
-### When your home IP changes
+### When your IP changes (Azure)
 
-SSH only accepts your current home IP, and home IPs change. If SSH (or
+SSH only accepts the IP in the firewall rule, and home IPs change. If SSH (or
 `deploy.sh` / `vm_status.sh`) times out, run:
 
 ```bash
 scripts/azure_allow_my_ip.sh
 ```
 
-It points the firewall rule at your new IP and removes the old one. The app
+It points the firewall rule at your current IP and removes the old one. The app
 keeps running either way; this only affects your SSH access.
 
-### Copy .env (after changing the token, chat ID or access settings)
+### Copy .env (first setup, and after changing the token, chat ID or access settings)
+
+Set `SRV` to the server's admin login, then copy the file and restart the
+service (this also starts it the first time):
 
 ```bash
-IP=$(az network public-ip show -g rg-exam-alert -n pip-exam-alert --query ipAddress -o tsv)
-scp -i ~/.ssh/exam_alert_azure .env azureuser@$IP:/home/azureuser/.env.upload
-ssh -i ~/.ssh/exam_alert_azure azureuser@$IP 'sudo install -o examalert -g examalert -m 600 /home/azureuser/.env.upload /opt/exam-alert/.env && shred -u /home/azureuser/.env.upload && sudo systemctl restart exam-alert'
+SRV=admin@<server IP>
+# Azure: SRV=azureuser@$(az network public-ip show -g rg-exam-alert -n pip-exam-alert --query ipAddress -o tsv)
+scp .env $SRV:.env.upload
+ssh $SRV 'sudo install -o examalert -g examalert -m 600 ~/.env.upload /opt/exam-alert/.env && shred -u ~/.env.upload && sudo systemctl restart exam-alert'
 ```
 
-### Stop everything if the credit runs low
+Add `-i ~/.ssh/your_key` to `scp` and `ssh` if the key isn't your default one
+(on Azure: `-i ~/.ssh/exam_alert_azure`).
+
+### Stop or delete the Azure VM
 
 Pause (no alerts while paused; the static IP still costs about $3.65/month):
 
@@ -349,19 +427,19 @@ az group delete -n rg-exam-alert --yes                     # VM, disk, IP, netwo
 az consumption budget delete --budget-name exam-alert-monthly   # optional
 ```
 
-Then remove the deploy key on GitHub (repo Settings → Deploy keys).
+If you added a deploy key, remove it on GitHub too (repo Settings → Deploy keys).
 
 ## 7. Run in the background on a Mac (launchd)
 
-**Retired:** exam-alert runs on the Azure VM now (section 6) and this
-LaunchAgent was uninstalled. The Mac's `data/notices.db` is a copy from the
-move and is now out of date. Use this section only if you move back, after
-stopping the VM and copying its database here (see "Stop everything" above).
+Good for trying it out or if your Mac is always on; for alerts around the clock,
+use a server (section 6). Run only one copy at a time: to move between machines,
+stop the old copy and copy its `data/notices.db` to the new one, so notices
+already alerted aren't sent again.
 
 Install (starts now, starts again at every login, restarts automatically if it crashes):
 
 ```bash
-cd "/Users/sanskarsingh/Code/Exam Alert"
+cd "/path/to/Exam Alert"
 "venv/bin/python" scripts/mac_agent.py install
 ```
 
@@ -386,7 +464,7 @@ letting the Mac go to sleep pauses it completely, so no checks and no alerts
 until the Mac wakes up. It also only runs while you are logged in. It resumes
 on its own after wake. To reduce sleeping while plugged in: System Settings →
 Battery (or Energy) → turn on "Prevent automatic sleeping when the display is
-off". A closed lid still sleeps. For 24/7 use, run it on the Azure VM (section 6).
+off". A closed lid still sleeps. For 24/7 use, run it on a server (section 6).
 
 ## 8. Run 24/7 on Windows (Task Scheduler)
 
@@ -465,7 +543,7 @@ TELEGRAM_API_BASE=http://127.0.0.1:8081 TELEGRAM_BOT_TOKEN=123456:fake-token-for
   TELEGRAM_CHAT_ID=1 python -m exam_alert --db /tmp/test.db --env-file /dev/null
 ```
 
-Never start the real bot on a second computer while the VM runs it.
+Never start the real bot on a second computer while another copy is running.
 
 ## Adding a source
 
@@ -499,7 +577,7 @@ selector, write a custom adapter (see `exam_alert/adapters/__init__.py`).
 ## Known limitations
 
 - Alerts arrive up to about 15 minutes after RRB posts (each region is checked
-  every 15 minutes), plus any time the app isn't running (e.g. while the VM
+  every 15 minutes), plus any time the app isn't running (e.g. while the server
   reboots). The first region to be checked triggers the alert; the region list
   then fills in by edits.
 - If the app is killed in the split second after Telegram accepted a message but
@@ -525,3 +603,7 @@ selector, write a custom adapter (see `exam_alert/adapters/__init__.py`).
   other regions had it earlier.
 - A title without a CEN in it (rare) never matches `/follow`; use `/region`,
   `/category` or `/all` for those.
+
+## License
+
+MIT, see [LICENSE](LICENSE). Copyright (c) 2026 Sanskar Singh.
