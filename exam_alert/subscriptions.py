@@ -148,6 +148,11 @@ class Access:
             if self.needs_revoke_entry(chat_id):
                 self.revoked.add(chat_id)
 
+    def is_named(self, chat_id: int) -> bool:
+        """True if this chat is allowed by name (.env or /allow) and not denied."""
+        with self._lock:
+            return chat_id not in self.revoked and (chat_id in self.allowed or chat_id in self.granted)
+
     def allowed_chats(self) -> set[int]:
         """Chats allowed by name (.env or /allow), minus /deny; never the owner."""
         with self._lock:
@@ -167,3 +172,17 @@ class Access:
             except ValueError:
                 raise AccessError(f"ALLOWED_CHAT_IDS: {part!r} is not a chat ID") from None
         return cls(owner=owner, mode=mode, allowed=frozenset(allowed))
+
+
+def max_users_from_env(default: int, environ=os.environ) -> int:
+    """MAX_USERS from .env: how many people (not counting the owner) may use the bot."""
+    text = (environ.get("MAX_USERS") or "").strip()
+    if not text:
+        return default
+    try:
+        value = int(text)
+    except ValueError:
+        raise AccessError(f"MAX_USERS must be a whole number, not {text!r}") from None
+    if value < 1:
+        raise AccessError("MAX_USERS must be at least 1")
+    return value

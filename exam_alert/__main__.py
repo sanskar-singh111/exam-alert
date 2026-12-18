@@ -18,7 +18,7 @@ from .fetcher import Fetcher
 from .lock import SingleInstance
 from .logging_setup import redact_secret, setup_logging
 from .storage import MigrationError, NoticeStore
-from .subscriptions import Access, AccessError
+from .subscriptions import Access, AccessError, max_users_from_env
 from .telegram import ConsoleNotifier, RateLimiter, TelegramNotifier, load_credentials
 
 log = logging.getLogger("exam_alert")
@@ -88,6 +88,8 @@ def main(argv: list[str] | None = None) -> int:
         owner_text = creds.chat_id
     try:
         access = Access.from_env(owner=int(owner_text))
+        from .commands import DEFAULT_MAX_USERS
+        max_users = max_users_from_env(DEFAULT_MAX_USERS)
     except ValueError as exc:   # AccessError, or a chat ID that isn't a number
         log.error("Config error: %s", exc if isinstance(exc, AccessError) else f"TELEGRAM_CHAT_ID: {exc}")
         return EXIT_CONFIG
@@ -119,10 +121,10 @@ def main(argv: list[str] | None = None) -> int:
                 # Its own database connection and HTTP session: it runs on its own thread.
                 command_store = NoticeStore(args.db, owner_chat_id=access.owner)
                 poller = Poller(TelegramNotifier(creds.token, limiter=limiter), command_store,
-                                CommandHandler(command_store, sources, access), access)
-                log.info("Access mode: %s (%d chat(s) in .env, %d with /allow, %d denied); code %s",
+                                CommandHandler(command_store, sources, access, max_users=max_users), access)
+                log.info("Access mode: %s (%d chat(s) in .env, %d with /allow, %d denied); max %d users; code %s",
                          access.mode, len(access.allowed), len(access.granted), len(access.revoked),
-                         poller.handler.version)
+                         max_users, poller.handler.version)
             try:
                 Runner(sources, store, fetcher, notifier, access, poller).run_forever()
             finally:

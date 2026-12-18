@@ -1,5 +1,9 @@
 # exam-alert
 
+> **Unofficial.** Not affiliated with the Railway Recruitment Boards (RRB), Indian
+> Railways or any government body. Always confirm a notice on the official RRB website.
+> See [PRIVACY.md](PRIVACY.md) and [TERMS.md](TERMS.md).
+
 Watches Indian government exam websites and sends a **Telegram** message when a
 new notice appears (results, answer keys, admit cards, notifications).
 
@@ -11,6 +15,28 @@ choose what they get with bot commands (`/follow 06/2024`, `/region Mumbai`,
 Sources currently configured: all 21 RRB regional pages on the unified portal
 `https://rrb.indianrailways.gov.in/<region>`. The old standalone RRB domains now
 only redirect there or are offline.
+
+## How to use the bot
+
+The public instance is **ResultPing**, [@ResultPing_bot](https://t.me/ResultPing_bot) on
+Telegram. Open it, send `/start`, then choose what you want:
+
+| Command | What it does |
+|---|---|
+| `/start` | Welcome and a short how-to |
+| `/follow 06/2024` | Notices for one exam (its CEN number); RPF: `/follow RPF 01/2024` |
+| `/region Mumbai` | Only notices from that RRB region |
+| `/category post` | Only one stage: `pre` (notifications), `exam` (admit cards), `post` (answer keys, results) |
+| `/all` | Every notice |
+| `/list` | What you get now |
+| `/unfollow`, `/unregion` | Remove a CEN or region (`all` removes every one) |
+| `/help` | All commands |
+| `/privacy` | What is stored about you and for how long ([PRIVACY.md](PRIVACY.md)) |
+| `/terms` | The rules and limits of this free service ([TERMS.md](TERMS.md)) |
+| `/stop` | Delete everything stored about you and stop all messages |
+
+Filters combine: `/follow 06/2024` + `/region Mumbai` = only 06/2024 notices from Mumbai.
+Details in section 5. To run your own copy, read on.
 
 ## How it works / what you need
 
@@ -88,6 +114,7 @@ pip install -r requirements.txt
    ```
    ACCESS_MODE=private          # private (default) or public
    ALLOWED_CHAT_IDS=111,222     # private mode: these chats may use it besides you
+   MAX_USERS=300                # most people who may use it besides you (default 300)
    ```
 
 ## 3. Run
@@ -149,6 +176,8 @@ python -m exam_alert --console         :: print alerts here instead of sending t
   spell hang for 15 seconds.
 - **Health.** If a source fails 5 checks in a row you get **one** warning, and
   **one** "working again" message when it recovers, not a message every cycle.
+  A page that suddenly shows no notices at all counts as a failed check too, so a
+  change in the site's layout is reported instead of silently stopping alerts.
 - **Daily check-in** at 9:00 AM IST: checks run, failures, and notices found in
   the last 24 hours, so you know it's still alive. If the app isn't running
   at 9:00, it is sent when the app is running again (up to 9:00 PM that day) and
@@ -170,6 +199,13 @@ People talk to the bot in a private chat. Groups and channels are ignored.
 | `/all` | Every notice (clears the filters above) |
 | `/list` | What you get now |
 | `/stop` | Deletes everything stored about you and stops all messages |
+| `/privacy` | Short privacy summary and a link to [PRIVACY.md](PRIVACY.md) |
+| `/terms` | Short terms summary and a link to [TERMS.md](TERMS.md) |
+
+`/start`, `/help` and the welcome after `/allow` end with a line saying the bot is
+unofficial. `/privacy` and `/terms` also work for chats that aren't allowed yet (they
+store nothing). If you run your own copy, change the links and contact address at the
+top of `exam_alert/commands.py`, and the two files, to your own.
 
 **Matching.** A notice goes to a person if it matches **all** the filters they
 set: `/follow 06/2024` + `/region Mumbai` = only 06/2024 notices from Mumbai.
@@ -206,6 +242,20 @@ dropped, never sent twice.
 sending to them (nothing piles up for them) and keeps their filters. Writing to
 the bot again unblocks them. Their data is deleted by `/stop`, or automatically
 30 days after they blocked it.
+
+**Abuse limits.**
+
+- At most 20 commands a minute per chat (the owner has no limit). The first command
+  over the limit gets a polite "please wait a minute"; the rest are dropped silently.
+  This is kept in memory only.
+- Messages longer than 500 characters are ignored: no reply, and the log only says
+  `(ignored: message over 500 characters)`.
+- `MAX_USERS` in `.env` (default 300) caps how many people, not counting the owner, may
+  use the bot. When it is reached, a new person gets a polite "full" reply and nothing
+  is stored; `/help`, `/list`, `/stop`, `/privacy` and `/terms` still work. Chats in
+  `ALLOWED_CHAT_IDS` or let in with `/allow` always get in. The owner gets one message
+  when 80% of the places are taken, and another only after the number first fell below
+  70%.
 
 **Access mode** (in `.env`, restart after changing it):
 
@@ -287,7 +337,8 @@ Mac or Windows), or the same notice is alerted twice.
   each checked with `PRAGMA integrity_check`. Result lines go to `logs/backup.log`.
 - Security updates install automatically every day. If one needs a reboot
   (e.g. a new kernel), the server reboots at 03:30 IST and the service starts again.
-- 1 GiB swap file, journal capped at 200 MB.
+- 1 GiB swap file, journal capped at 200 MB and one month (so logs with chat IDs
+  don't stay longer than PRIVACY.md says).
 - The backup and reboot times assume the server clock is UTC (the default on
   cloud images). Alerts and the 9:00 check-in always use IST; `app.log` times
   are UTC; `scripts/vm_status.sh` shows log times in IST.
@@ -310,7 +361,7 @@ subscriptions only allow a few regions; pick one your subscription offers.
 | Public IP | `pip-exam-alert` | Standard, static |
 | Network | `vnet-exam-alert`, `vm-exam-alertVMNic` | private network and network card |
 | Firewall (NSG) | `nsg-exam-alert` | one inbound rule, `allow-ssh-my-ip`: port 22 from your IP only. Nothing else is open. |
-| Budget | `exam-alert-monthly` | $5/month on the subscription, email at 50% and 100% of actual cost (optional) |
+| Budget | `exam-alert-monthly` | ₹450 (about $5) a month on the subscription, email at 50% and 100% of actual cost (optional). The amount is in the subscription's billing currency, here rupees |
 
 ### Costs on Azure for Students (checked 26 Nov 2026)
 
@@ -406,6 +457,19 @@ ssh $SRV 'sudo install -o examalert -g examalert -m 600 ~/.env.upload /opt/exam-
 
 Add `-i ~/.ssh/your_key` to `scp` and `ssh` if the key isn't your default one
 (on Azure: `-i ~/.ssh/exam_alert_azure`).
+
+### Bot menu and description
+
+`scripts/set_bot_profile.py` sets the command menu Telegram shows (the owner's chat
+also gets the owner commands), the bot's description and its short description. Run it
+on the server, where `.env` is. Without `--apply` it only prints the texts:
+
+```bash
+sudo -u examalert /opt/exam-alert/venv/bin/python /opt/exam-alert/scripts/set_bot_profile.py
+sudo -u examalert /opt/exam-alert/venv/bin/python /opt/exam-alert/scripts/set_bot_profile.py --apply
+```
+
+Change the texts at the top of the script for your own bot first.
 
 ### Stop or delete the Azure VM
 
@@ -571,8 +635,8 @@ selector, write a custom adapter (see `exam_alert/adapters/__init__.py`).
   version happens on start and keeps everything; earlier alerts count as sent
   to the owner.
 - `data/notices.lock`: stops two copies running at once
-- `logs/app.log`: detailed log, rotated at 1 MB, last 5 files kept. The bot
-  token is always replaced with `***`.
+- `logs/app.log`: detailed log, rotated at 1 MB, last 5 files kept (about a month
+  with one source list like this one). The bot token is always replaced with `***`.
 
 ## Known limitations
 

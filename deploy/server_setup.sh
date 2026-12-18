@@ -54,7 +54,7 @@ grep -q '^/swapfile ' /etc/fstab || echo '/swapfile none swap sw 0 0' >> /etc/fs
 
 echo "== Journal size limit"
 mkdir -p /etc/systemd/journald.conf.d
-printf '[Journal]\nSystemMaxUse=200M\n' > /etc/systemd/journald.conf.d/exam-alert.conf
+printf '[Journal]\nSystemMaxUse=200M\nMaxRetentionSec=1month\n' > /etc/systemd/journald.conf.d/exam-alert.conf
 systemctl restart systemd-journald
 
 echo "== App user ($APP_USER, no login shell)"

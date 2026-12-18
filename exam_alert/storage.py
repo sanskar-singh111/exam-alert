@@ -510,6 +510,11 @@ class NoticeStore:
                 "ON CONFLICT(chat_id) DO UPDATE SET filters = excluded.filters, updated_at = excluded.updated_at, "
                 "blocked = 0", (chat_id, filters.to_json(), when_s, when_s))
 
+    def user_count(self) -> int:
+        """People who use the bot, not counting the owner (blocked ones included until purged)."""
+        return self.conn.execute("SELECT COUNT(*) FROM users WHERE chat_id != ?",
+                                 (self.owner if self.owner is not None else -1,)).fetchone()[0]
+
     def delete_user(self, chat_id: int) -> None:
         """Remove everything stored for this chat (/stop, or blocked for 30 days)."""
         with self._tx():

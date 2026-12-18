@@ -16,6 +16,7 @@ import logging
 import re
 import threading
 import time
+from collections import deque
 from dataclasses import replace
 from datetime import datetime
 from typing import Callable
@@ -34,10 +35,70 @@ POLL_TIMEOUT = 25            # seconds Telegram holds a getUpdates request open
 OFFSET_KEY = "updates_offset"
 
 NOT_OPEN = ("Sorry, this bot isn't open to everyone yet. It's in a small private test for now. "
-            "Please check back later.")
+            "Please check back later. If you were invited, send /start to ask for access.\n\n"
+            "/privacy and /terms explain how the bot works.")
 
 OWNER_COMMANDS = frozenset({"allow", "deny", "users", "status"})
 ACCESS_REQUEST_EVERY = 24 * 3600   # seconds: at most one access request to the owner per chat
+
+# Commands anyone may use, even a chat that isn't allowed: they store and send nothing else.
+OPEN_COMMANDS = frozenset({"privacy", "terms"})
+# Commands that never create a user, so they still work when the user cap is reached.
+NO_ACCOUNT_COMMANDS = frozenset({"help", "list", "stop"}) | OPEN_COMMANDS
+
+# Abuse limits.
+MAX_TEXT_LENGTH = 500        # longer messages are ignored without a reply
+RATE_LIMIT = 20              # commands per chat ...
+RATE_WINDOW = 60             # ... per this many seconds; the owner is exempt
+DEFAULT_MAX_USERS = 300
+CAP_WARN_SHARE = 0.8         # tell the owner once when this share of MAX_USERS is taken
+CAP_RESET_SHARE = 0.7        # ... and again only after it fell below this share
+CAP_ALERT_KEY = "user_cap_alert_sent"
+
+REPO_URL = "https://github.com/sanskar-singh111/exam-alert"
+PRIVACY_URL = f"{REPO_URL}/blob/main/PRIVACY.md"
+TERMS_URL = f"{REPO_URL}/blob/main/TERMS.md"
+CONTACT = "isanskarsingh06@gmail.com"
+
+UNOFFICIAL = ("ℹ️ <i>Unofficial bot: not affiliated with RRB, Indian Railways or any government body. "
+              "Always confirm on the official RRB website.</i>")
+
+TOO_FAST = (f"You're sending commands very fast. Please wait a minute and try again "
+            f"(the limit is {RATE_LIMIT} a minute).")
+
+USERS_FULL = ("Sorry, this bot is full right now: it has reached the number of people it can serve. "
+              "Please try again later.\n\n/privacy and /terms explain how the bot works.")
+
+PRIVACY_TEXT = (
+    "🔒 <b>Privacy</b>\n"
+    "• <b>Stored:</b> your chat ID, your filters (/follow, /region, /category), when you joined and "
+    "last changed them, and whether you blocked the bot. Also which notices were sent to you, so you "
+    "never get one twice. No name, username, phone number or message text.\n"
+    "• <b>Why:</b> only to send you the notices you asked for. Nothing is sold or shared.\n"
+    "• <b>Where:</b> a server in a Microsoft Azure data centre in India.\n"
+    "• <b>How long:</b> until you send /stop, which deletes it at once. If you block the bot, it is "
+    "deleted after 30 days. Server logs (chat ID and command name only) are deleted within about "
+    "a month, backups after 7 days.\n"
+    "• Telegram itself also handles your messages, under its own privacy policy.\n\n"
+    f"Full text: <a href=\"{PRIVACY_URL}\">PRIVACY.md</a>\nQuestions: {CONTACT}")
+
+TERMS_TEXT = (
+    "📄 <b>Terms</b>\n"
+    "• <b>Unofficial and free:</b> not affiliated with RRB, Indian Railways or any government body. "
+    "Always confirm on the official RRB website.\n"
+    "• <b>No guarantee:</b> notices can arrive late, be missed or be wrong. The bot reads the RRB "
+    "websites, which change and go down, and the server can fail. Don't rely on it alone for "
+    "deadlines.\n"
+    "• <b>No liability</b> for missed, late or wrong notices, or anything that follows from them.\n"
+    f"• <b>Fair use:</b> at most {RATE_LIMIT} commands a minute. Chats that abuse the bot may be "
+    "blocked. The service can change or stop at any time.\n\n"
+    f"Full text: <a href=\"{TERMS_URL}\">TERMS.md</a>\nQuestions: {CONTACT}")
+
+
+def cap_alert_text(count: int, max_users: int) -> str:
+    return (f"👥 <b>{count} of {max_users} user places are taken</b> ({count * 100 // max_users}%). "
+            f"At {max_users}, new people get a polite “full” reply (chats you allowed by name still "
+            "get in). To allow more, raise MAX_USERS in .env and restart.")
 
 WELCOME_ALLOWED = ("✅ <b>You're in!</b> You can use this bot now. It sends <b>RRB exam notices</b> "
                    "(results, admit cards, answer keys, ...) as soon as they appear.\n\n"
@@ -45,7 +106,7 @@ WELCOME_ALLOWED = ("✅ <b>You're in!</b> You can use this bot now. It sends <b>
                    "/follow 06/2024 — one exam (CEN number)\n"
                    "/region Mumbai — one region\n"
                    "/all — everything\n\n"
-                   "/help shows all commands.")
+                   "/help shows all commands.\n\n" + UNOFFICIAL)
 
 
 def access_request_text(chat_id: int) -> str:
@@ -69,8 +130,9 @@ class CommandHandler:
 
     def __init__(self, store: NoticeStore, sources: list[SourceConfig], access: Access,
                  send: Callable[[int, str], SendResult] | None = None, version: str | None = None,
-                 started_at: datetime | None = None):
+                 started_at: datetime | None = None, max_users: int = DEFAULT_MAX_USERS):
         self.store, self.sources, self.access = store, sources, access
+        self.max_users = max_users
         self.send = send                     # for messages to other chats (the /allow welcome)
         self.version = version or code_version()
         self.started_at = started_at or utc_now()
@@ -97,9 +159,39 @@ class CommandHandler:
         if method is None:
             return f"Sorry, I don't know /{_quote(command, 20)}. Send /help to see what I can do."
         user = self.store.get_user(chat_id)
+        if user is None and command not in NO_ACCOUNT_COMMANDS and self._cap_reached(chat_id):
+            log.info("Chat %s: not added, the user cap (%d) is reached", chat_id, self.max_users)
+            return USERS_FULL
         if user and user.blocked:              # they wrote to us, so they unblocked the bot
             self.store.save_user(chat_id, user.filters)
-        return method(chat_id, args)
+        reply = method(chat_id, args)
+        if chat_id != self.access.owner and (user is None) != (self.store.get_user(chat_id) is None):
+            self._check_cap_alert()            # someone joined or left
+        return reply
+
+    # --- user cap ----------------------------------------------------------
+
+    def _cap_reached(self, chat_id: int) -> bool:
+        """True if a new user can't be added. The owner and chats allowed by name always can."""
+        if chat_id == self.access.owner or self.access.is_named(chat_id):
+            return False
+        return self.store.user_count() >= self.max_users
+
+    def _check_cap_alert(self) -> None:
+        """Tell the owner once when CAP_WARN_SHARE of MAX_USERS is taken (again only after a real drop)."""
+        count = self.store.user_count()
+        sent = self.store.get_state(CAP_ALERT_KEY) == "1"
+        if not sent and count >= self.max_users * CAP_WARN_SHARE:
+            if self.send is None:
+                return
+            result = self.send(self.access.owner, cap_alert_text(count, self.max_users))
+            if result.ok:
+                self.store.set_state(CAP_ALERT_KEY, "1")
+                log.info("Told the owner that %d of %d user places are taken", count, self.max_users)
+            else:
+                log.warning("User cap warning could not be sent to the owner: %s", result.error)
+        elif sent and count < self.max_users * CAP_RESET_SHARE:
+            self.store.set_state(CAP_ALERT_KEY, "0")
 
     def is_known(self, chat_id: int, command: str) -> bool:
         """`command` without the slash. Owner commands only exist for the owner."""
@@ -193,7 +285,7 @@ class CommandHandler:
                 "/category post — a stage: pre, exam or post\n"
                 "/all — everything\n\n"
                 "/list shows your choices, /help all commands, /stop deletes your data.\n\n"
-                + self.summary(chat_id))
+                + self.summary(chat_id) + "\n\n" + UNOFFICIAL)
 
     def cmd_help(self, chat_id: int, args: str) -> str:
         return ("<b>Commands</b>\n"
@@ -207,9 +299,12 @@ class CommandHandler:
                 "(/category all: every stage)\n"
                 "/all — every notice (clears the filters above)\n"
                 "/list — what you get now\n"
-                "/stop — delete everything stored about you and stop all messages\n\n"
+                "/stop — delete everything stored about you and stop all messages\n"
+                "/privacy — what is stored about you and for how long\n"
+                "/terms — the rules and limits of this free service\n\n"
                 "A notice reaches you when it matches <b>all</b> the filters you set: "
-                "/follow 06/2024 + /region Mumbai = only 06/2024 notices from Mumbai."
+                "/follow 06/2024 + /region Mumbai = only 06/2024 notices from Mumbai.\n\n"
+                + UNOFFICIAL
                 + ("\n\n<b>Owner only</b>\n"
                    "/allow 123456789 — let that chat use the bot (and send it a welcome)\n"
                    "/deny 123456789 — delete that chat's data and stop all messages to it\n"
@@ -325,6 +420,12 @@ class CommandHandler:
 
     def cmd_list(self, chat_id: int, args: str) -> str:
         return self.summary(chat_id)
+
+    def cmd_privacy(self, chat_id: int, args: str) -> str:
+        return PRIVACY_TEXT
+
+    def cmd_terms(self, chat_id: int, args: str) -> str:
+        return TERMS_TEXT
 
     def cmd_stop(self, chat_id: int, args: str) -> str:
         if chat_id == self.access.owner:
@@ -462,6 +563,10 @@ class Poller:
         # chat ID -> when the owner was last told it asked for access. In memory only:
         # nothing about someone who isn't allowed is ever stored.
         self._requested: dict[int, float] = {}
+        # chat ID -> times of its recent commands (rate limit), and chats already told to slow
+        # down in this window. In memory only.
+        self._recent: dict[int, deque[float]] = {}
+        self._told_slow: set[int] = set()
         self._clock = clock
         self.stop_event = threading.Event()
         self._thread: threading.Thread | None = None
@@ -526,8 +631,17 @@ class Poller:
             return                                   # groups and channels: ignored for now
         chat_id = int(chat["id"])
         text = msg.get("text") or ""
+        if len(text) > MAX_TEXT_LENGTH:
+            log.info("Chat %s: (ignored: message over %d characters)", chat_id, MAX_TEXT_LENGTH)
+            return
+        if not self._within_rate_limit(chat_id):
+            return
         command = text.split(maxsplit=1)[0].split("@", 1)[0].lower() if text.startswith("/") else "(text)"
         if not self.access.can_use(chat_id):
+            if command[1:] in OPEN_COMMANDS:
+                log.info("Chat %s (not allowed): %s", chat_id, command)
+                self._reply(chat_id, getattr(self.handler, f"cmd_{command[1:]}")(chat_id, ""))
+                return
             log.info("Chat %s is not allowed (%s); sent the 'not open yet' reply", chat_id,
                      "private mode" if self.access.mode == "private" else "denied")
             self._reply(chat_id, NOT_OPEN)
@@ -538,6 +652,32 @@ class Poller:
         known = command == "(text)" or self.handler.is_known(chat_id, command[1:])
         log.info("Chat %s: %s", chat_id, command if known else "(unknown command)")
         self._reply(chat_id, reply)
+
+    def _within_rate_limit(self, chat_id: int) -> bool:
+        """At most RATE_LIMIT commands per chat per RATE_WINDOW seconds (the owner is exempt).
+
+        The first command over the limit gets one polite reply; the rest are dropped silently.
+        """
+        if chat_id == self.access.owner:
+            return True
+        now = self._clock()
+        if len(self._recent) > 1000:           # forget chats that went quiet
+            self._recent = {c: q for c, q in self._recent.items() if q and now - q[-1] < RATE_WINDOW}
+            self._told_slow &= set(self._recent)
+        recent = self._recent.setdefault(chat_id, deque())
+        while recent and now - recent[0] >= RATE_WINDOW:
+            recent.popleft()
+        if len(recent) >= RATE_LIMIT:
+            if chat_id not in self._told_slow:
+                self._told_slow.add(chat_id)
+                log.info("Chat %s: over %d commands a minute; told to slow down", chat_id, RATE_LIMIT)
+                self._reply(chat_id, TOO_FAST)
+            else:
+                log.debug("Chat %s: over the rate limit; ignored", chat_id)
+            return False
+        recent.append(now)
+        self._told_slow.discard(chat_id)
+        return True
 
     def _reply(self, chat_id: int, text: str) -> None:
         result = self.client.send(chat_id, text)
