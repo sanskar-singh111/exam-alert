@@ -458,6 +458,51 @@ ssh $SRV 'sudo install -o examalert -g examalert -m 600 ~/.env.upload /opt/exam-
 Add `-i ~/.ssh/your_key` to `scp` and `ssh` if the key isn't your default one
 (on Azure: `-i ~/.ssh/exam_alert_azure`).
 
+### Alert when the app stops (healthchecks.io)
+
+The daily check-in only tells you the app is alive once a day, and a stopped
+app can't send anything. For a faster alert, use a free
+[healthchecks.io](https://healthchecks.io) check as a dead man's switch:
+
+1. Create a check with **Period 5 minutes** and **Grace 10 minutes**, and turn on
+   the alert you want (email, Telegram, ...).
+2. Put its ping URL in the server's `.env` as `HEALTHCHECK_URL=...` and restart
+   the service.
+
+Then the app:
+
+- pings `<url>/start` when it starts;
+- pings `<url>` every 5 minutes, but only while it is healthy: at least one
+  region check finished in the last 10 minutes and the alert sender ran in the
+  last 5 minutes. The ping carries nothing else (no counts, no IDs);
+- sends nothing when it stops, so a stopped service, a crash, a hung scheduler
+  or a VM that is down all end in an alert after about 15 minutes.
+
+A slow or unreachable healthchecks.io never delays checks or alerts: the ping
+runs on its own thread with a 5-second timeout and errors only go to the log.
+The URL is replaced with `***` in the logs. Leave `HEALTHCHECK_URL` empty to
+turn this off.
+
+To add (or replace) the URL on the server without it showing on screen or in
+your shell history, set `SRV` as in "Copy .env" below, run these, and paste the
+URL at the prompt (nothing is shown while you paste; press Enter):
+
+```bash
+printf 'Ping URL: '; read -rs HC; echo
+```
+
+```bash
+ssh $SRV 'sudo -u examalert sh -c "f=/opt/exam-alert/.env; sed -i /^HEALTHCHECK_URL=/d \$f; tail -c1 \$f | read -r _ || echo >> \$f; cat >> \$f" && sudo systemctl restart exam-alert' <<< "HEALTHCHECK_URL=$HC"; unset HC
+```
+
+The URL goes to the server through SSH's input, never on a command line, and
+the service restarts with it. Copying `.env` from your computer (below)
+replaces the server's file, so run this again afterwards if your local `.env`
+has no `HEALTHCHECK_URL`.
+
+To test it, stop the service for about 20 minutes (`sudo systemctl stop
+exam-alert`), check that the alert arrives, then start it again.
+
 ### Bot menu and description
 
 `scripts/set_bot_profile.py` sets the command menu Telegram shows (the owner's chat
@@ -636,7 +681,7 @@ selector, write a custom adapter (see `exam_alert/adapters/__init__.py`).
   to the owner.
 - `data/notices.lock`: stops two copies running at once
 - `logs/app.log`: detailed log, rotated at 1 MB, last 5 files kept (about a month
-  with one source list like this one). The bot token is always replaced with `***`.
+  with one source list like this one). The bot token and `HEALTHCHECK_URL` are always replaced with `***`.
 
 ## Known limitations
 

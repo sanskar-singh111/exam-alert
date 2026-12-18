@@ -125,8 +125,14 @@ def main(argv: list[str] | None = None) -> int:
                 log.info("Access mode: %s (%d chat(s) in .env, %d with /allow, %d denied); max %d users; code %s",
                          access.mode, len(access.allowed), len(access.granted), len(access.revoked),
                          max_users, poller.handler.version)
+            runner = Runner(sources, store, fetcher, notifier, access, poller)
+            from .healthcheck import HealthPinger, url_from_env
+            health_url = url_from_env()
+            if health_url:
+                redact_secret(health_url)   # anyone with the URL could ping it
+                runner.pinger = HealthPinger(health_url, runner.health)
             try:
-                Runner(sources, store, fetcher, notifier, access, poller).run_forever()
+                runner.run_forever()
             finally:
                 if poller:
                     poller.store.close()

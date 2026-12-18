@@ -26,6 +26,7 @@ from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
     from .commands import Poller
+    from .healthcheck import HealthPinger
 
 log = logging.getLogger(__name__)
 
@@ -36,6 +37,10 @@ HEARTBEAT_HOUR_IST = 9
 # 9:00 (APScheduler would otherwise skip it).
 HEARTBEAT_GRACE = timedelta(hours=12)
 SLEEP_GAP_SECONDS = 90   # a jump this big in the clock means the computer was asleep
+# Health (for the HEALTHCHECK_URL ping): a region check finished this recently,
+# and the dispatcher ran this recently (it runs every minute).
+CHECK_STALE_AFTER = timedelta(minutes=10)
+DISPATCH_STALE_AFTER = timedelta(minutes=5)
 
 
 def plan_start_times(sources: list[SourceConfig], last_checked: dict[str, datetime | None],
@@ -100,9 +105,13 @@ class Runner:
     """Owns the scheduler and runs every job one at a time (SQLite-friendly)."""
 
     def __init__(self, sources: list[SourceConfig], store: NoticeStore, fetcher: Fetcher,
-                 notifier: Notifier, access: Access, poller: "Poller | None" = None):
+                 notifier: Notifier, access: Access, poller: "Poller | None" = None,
+                 pinger: "HealthPinger | None" = None):
         self.sources, self.store, self.fetcher, self.notifier = sources, store, fetcher, notifier
-        self.access, self.poller = access, poller
+        self.access, self.poller, self.pinger = access, poller, pinger
+        # Set by the jobs, read by health(); plain assignments, safe across threads.
+        self.last_check_done: datetime | None = None
+        self.last_dispatch_done: datetime | None = None
         self.scheduler = BackgroundScheduler(
             timezone=IST,
             executors={"default": ThreadPoolExecutor(max_workers=1)},
@@ -111,8 +120,11 @@ class Runner:
 
     def add_jobs(self, now: datetime | None = None) -> None:
         now = now or utc_now()
-        starts = plan_start_times(self.sources, {s.name: self.store.last_checked(s.name)
-                                                 for s in self.sources}, now)
+        last_checked = {s.name: self.store.last_checked(s.name) for s in self.sources}
+        # Checks from before a restart count, so pings go on while recently checked
+        # sources wait out their interval.
+        self.last_check_done = max((t for t in last_checked.values() if t), default=None)
+        starts = plan_start_times(self.sources, last_checked, now)
         for src in self.sources:
             self.scheduler.add_job(
                 self._check, IntervalTrigger(minutes=src.check_interval_minutes, start_date=starts[src.name]),
@@ -137,6 +149,7 @@ class Runner:
         except Exception:
             log.exception("%s: unexpected error during check", src.name)
             return
+        self.last_check_done = utc_now()   # also when the site failed: the check itself ran
         if result.new:
             self._dispatch()   # alert (or update the region list) right away, not on the next tick
 
@@ -150,6 +163,18 @@ class Runner:
                          report.edits_made, report.edits_failed, report.edits_waiting)
         except Exception:
             log.exception("Unexpected error while sending alerts")
+        self.last_dispatch_done = utc_now()
+
+    def health(self, now: datetime | None = None) -> tuple[bool, str]:
+        """(True, "") if a region check finished and the dispatcher ran recently."""
+        now = now or utc_now()
+        if not self.scheduler.running:
+            return False, "the scheduler is not running"
+        if self.last_check_done is None or now - self.last_check_done > CHECK_STALE_AFTER:
+            return False, f"no region check finished in the last {CHECK_STALE_AFTER.seconds // 60} min"
+        if self.last_dispatch_done is None or now - self.last_dispatch_done > DISPATCH_STALE_AFTER:
+            return False, f"the dispatcher has not run in the last {DISPATCH_STALE_AFTER.seconds // 60} min"
+        return True, ""
 
     def _heartbeat(self) -> None:
         try:
@@ -180,6 +205,8 @@ class Runner:
         self.scheduler.start()
         if self.poller:
             self.poller.start()
+        if self.pinger:
+            self.pinger.start()
         log.info("Running: %d sources, checks staggered across the interval. Press Ctrl+C to stop.",
                  len(self.sources))
         try:
@@ -192,6 +219,8 @@ class Runner:
                              "skipped checks run on their next turn", (now - last) / 60)
                 last = now
         finally:
+            if self.pinger:
+                self.pinger.stop()   # no ping on the way out: a stopped app should alert
             if self.poller:
                 self.poller.stop()
             self.scheduler.shutdown(wait=True)

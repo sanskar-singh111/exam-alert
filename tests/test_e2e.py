@@ -200,12 +200,15 @@ def test_the_real_entry_point_answers_commands_and_stops_cleanly(tmp_path, fake)
     import threading
 
     body = page((OLD, "Mumbai"))
+    pings: list[str] = []   # the same local server plays healthchecks.io under /hc/
 
     class RRB(BaseHTTPRequestHandler):
         def log_message(self, *args):
             pass
 
         def do_GET(self):
+            if self.path.startswith("/hc/"):
+                pings.append(self.path)
             self.send_response(200)
             self.send_header("Content-Type", "text/html; charset=utf-8")
             self.end_headers()
@@ -219,7 +222,8 @@ def test_the_real_entry_point_answers_commands_and_stops_cleanly(tmp_path, fake)
     env_file = tmp_path / ".env"           # empty: the real .env is never read
     env_file.write_text("")
     env = {**os.environ, "TELEGRAM_BOT_TOKEN": fake.token, "TELEGRAM_CHAT_ID": str(OWNER),
-           "TELEGRAM_API_BASE": fake.url, "ACCESS_MODE": "private", "ALLOWED_CHAT_IDS": str(USER_A)}
+           "TELEGRAM_API_BASE": fake.url, "ACCESS_MODE": "private", "ALLOWED_CHAT_IDS": str(USER_A),
+           "HEALTHCHECK_URL": f"http://127.0.0.1:{rrb.server_address[1]}/hc/secret-uuid"}
     proc = subprocess.Popen([sys.executable, "-m", "exam_alert", "--config", str(config),
                              "--db", str(tmp_path / "n.db"), "--env-file", str(env_file),
                              "--log-dir", str(tmp_path / "logs")],
@@ -239,3 +243,5 @@ def test_the_real_entry_point_answers_commands_and_stops_cleanly(tmp_path, fake)
     assert proc.returncode == 0, out
     assert "Listening for bot commands" in out and "baseline recorded" in out and "Stopped cleanly" in out
     assert "Traceback" not in out
+    assert pings == ["/hc/secret-uuid/start"]          # start ping only; nothing on a clean stop
+    assert "Health pings on" in out and "secret-uuid" not in out
