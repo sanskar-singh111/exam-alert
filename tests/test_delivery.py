@@ -76,7 +76,7 @@ def test_the_owner_gets_everything_whatever_their_own_filters_say(store):
 
 def test_health_messages_and_check_ins_go_to_the_owner_only(store):
     store.save_user(ALICE, Filters(all=True))
-    store.enqueue("heartbeat", detail="💓 check-in", wait_for_cycle=False)
+    store.enqueue("heartbeat", detail="Daily check-in", wait_for_cycle=False)
     store.enqueue("source_down", "RRB Patna", '{"failures": 5, "error": "x"}', wait_for_cycle=False)
     n = PerChatIds()
     dispatch(store, n, SOURCES, ACCESS)
@@ -131,7 +131,7 @@ def test_a_region_filtered_user_gets_a_new_alert_when_their_region_posts(store):
     store.add_new([notice("Mumbai", seen_at=now + timedelta(minutes=1))])
     dispatch(store, n, SOURCES, ACCESS, now=now + timedelta(minutes=1))
     [alice] = n.texts_for(ALICE)
-    assert "📍 Appeared on: Mumbai" in alice and "Chandigarh" not in alice
+    assert "Appeared on: Mumbai" in alice and "Chandigarh" not in alice
     assert "Chandigarh, Mumbai" in n.edits_for(OWNER)[0][1] and len(n.texts_for(OWNER)) == 1
 
 
@@ -152,7 +152,7 @@ def test_edits_are_debounced_per_chat_and_stop_after_three_hours(store):
     report = dispatch(store, n, SOURCES, ACCESS, now=later)
     assert report.late_regions == 2
     for chat in (OWNER, ALICE):
-        assert n.texts_for(chat)[-1].startswith("🔔 <b>1 notice on a new region</b>")
+        assert n.texts_for(chat)[-1].startswith("<b>1 notice on a new region</b>")
         assert "Appeared on: Jammu" in n.texts_for(chat)[-1]
 
 

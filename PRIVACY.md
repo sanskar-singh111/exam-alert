@@ -4,16 +4,16 @@ This is about the Telegram bot **ResultPing** ([@ResultPing_bot](https://t.me/Re
 which runs the code in this repository.
 
 **Unofficial.** ResultPing is a free, personal project. It is not affiliated with the
-Railway Recruitment Boards (RRB), Indian Railways or any government body. Always confirm
-a notice on the official RRB website.
+Railway Recruitment Boards (RRB), the Union Public Service Commission (UPSC), Indian
+Railways or any government body. Always confirm a notice on the official website.
 
 ## What is stored
 
 Only what the bot needs to send you the notices you asked for:
 
 - your Telegram **chat ID** (a number Telegram gives every chat)
-- your **filters**: the CENs, regions and stages you chose with `/follow`, `/region`,
-  `/category` or `/all`
+- your **filters**: the exam boards, CENs, exams, regions and stages you chose with
+  `/exam`, `/follow`, `/region`, `/category` or `/all`
 - **when** you started using the bot and when you last changed your filters
 - whether you **blocked** the bot
 - which notices were **sent to you**, with the Telegram message ID of each (so you never

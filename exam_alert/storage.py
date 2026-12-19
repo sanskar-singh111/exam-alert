@@ -13,7 +13,7 @@ from typing import Callable, Iterable
 from .models import Notice, group_key, utc_now
 from .subscriptions import Filters
 
-SCHEMA_VERSION = 5
+SCHEMA_VERSION = 6
 
 # Status of a notice row (one row = one title + link on one region's page):
 #   baseline  recorded silently on a source's first check; never alerted
@@ -111,7 +111,7 @@ CREATE INDEX IF NOT EXISTS idx_alert_messages_sent ON alert_messages(sent_at)
 _MIGRATE_TO_V4 = """
 CREATE TABLE users (                           -- one row per person using the bot, nothing else about them
     chat_id     INTEGER PRIMARY KEY,
-    filters     TEXT    NOT NULL DEFAULT '{}', -- JSON: all, cens, regions, categories
+    filters     TEXT    NOT NULL DEFAULT '{}', -- JSON: all, cens, regions, categories (v6: boards, exams)
     created_at  TEXT    NOT NULL,
     updated_at  TEXT    NOT NULL,              -- last change (also: when they blocked the bot)
     blocked     INTEGER NOT NULL DEFAULT 0     -- 1 = Telegram said 403: they blocked the bot
@@ -168,6 +168,20 @@ CREATE TABLE IF NOT EXISTS access_list (       -- one row per chat the owner all
     changed_at  TEXT    NOT NULL
 )
 """
+
+# v6: exam boards. Everyone who used the bot so far chose RRB notices, so their saved
+# filters get "boards": ["rrb"] written in: nobody starts getting another board's
+# notices because of an upgrade. Nothing else changes (RRB group keys stay as they are).
+def _migrate_users_to_v6(conn: sqlite3.Connection) -> int:
+    changed = 0
+    for chat_id, text in conn.execute("SELECT chat_id, filters FROM users").fetchall():
+        data = json.loads(text or "{}")
+        if not isinstance(data.get("boards"), list):
+            data["boards"] = ["rrb"]
+            conn.execute("UPDATE users SET filters = ? WHERE chat_id = ?",
+                         (json.dumps(data, separators=(",", ":")), chat_id))
+            changed += 1
+    return changed
 
 
 class MigrationError(RuntimeError):
@@ -290,7 +304,12 @@ class NoticeStore:
         if version < 5:
             with self._tx():
                 self.conn.execute(_MIGRATE_TO_V5)
-                self.conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
+                self.conn.execute("PRAGMA user_version = 5")
+            version = 5
+        if version < 6:
+            with self._tx():
+                _migrate_users_to_v6(self.conn)
+                self.conn.execute("PRAGMA user_version = 6")
 
     @contextmanager
     def _tx(self):

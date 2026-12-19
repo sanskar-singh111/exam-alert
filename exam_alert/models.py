@@ -62,10 +62,16 @@ def title_date(title: str) -> date | None:
         return None
 
 
-def group_key(title: str) -> str:
-    """Notices with the same normalised title are one alert (e.g. a national
-    notice listed on all 21 RRB regional pages, each with its own link)."""
-    return normalize_title(title)
+def group_key(title: str, board: str = "rrb") -> str:
+    """Notices with the same normalised title on the same board are one alert (e.g. a
+    national notice listed on all 21 RRB regional pages, each with its own link).
+
+    RRB keys are the bare title, as they were before other boards existed, so
+    stored RRB history keeps matching. Other boards' keys start with the board,
+    so a UPSC title never merges with an RRB one.
+    """
+    title_key = normalize_title(title)
+    return title_key if board == "rrb" else f"{board}|{title_key}"
 
 
 def notice_hash(title: str, url: str) -> str:
@@ -81,6 +87,7 @@ class Notice:
     source: str
     seen_at: datetime = field(default_factory=utc_now)
     category: str | None = None   # e.g. which tab of the page it was listed under
+    board: str = "rrb"            # exam board of its source (sources.yaml `board:`)
 
     @property
     def hash(self) -> str:
@@ -88,4 +95,4 @@ class Notice:
 
     @property
     def group_key(self) -> str:
-        return group_key(self.title)
+        return group_key(self.title, self.board)

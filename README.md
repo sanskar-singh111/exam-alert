@@ -1,20 +1,25 @@
 # exam-alert
 
-> **Unofficial.** Not affiliated with the Railway Recruitment Boards (RRB), Indian
-> Railways or any government body. Always confirm a notice on the official RRB website.
+> **Unofficial.** Not affiliated with the Railway Recruitment Boards (RRB), the Union
+> Public Service Commission (UPSC), Indian Railways or any government body. Always confirm
+> a notice on the official website.
 > See [PRIVACY.md](PRIVACY.md) and [TERMS.md](TERMS.md).
 
 Watches Indian government exam websites and sends a **Telegram** message when a
 new notice appears (results, answer keys, admit cards, notifications).
 
 The owner of the bot gets every notice plus health messages; other people can
-choose what they get with bot commands (`/follow 06/2024`, `/region Mumbai`,
-...), see section 5. Who may use it is set by the access mode and the owner's
+choose what they get with bot commands (`/exam upsc`, `/follow 06/2024`,
+`/follow cds`, `/region Mumbai`, ...), see section 5. Who may use it is set by the access mode and the owner's
 `/allow` and `/deny`.
 
-Sources currently configured: all 21 RRB regional pages on the unified portal
-`https://rrb.indianrailways.gov.in/<region>`. The old standalone RRB domains now
-only redirect there or are offline.
+Sources currently configured, by exam board:
+
+- **RRB**: all 21 regional pages on the unified portal
+  `https://rrb.indianrailways.gov.in/<region>`. The old standalone RRB domains now
+  only redirect there or are offline.
+- **UPSC**: the "What's New" list on `https://www.upsc.gov.in/home/` (civil services,
+  CDS, NDA & NA, CAPF, ESE and every other UPSC exam and recruitment).
 
 ## How to use the bot
 
@@ -24,12 +29,14 @@ Telegram. Open it, send `/start`, then choose what you want:
 | Command | What it does |
 |---|---|
 | `/start` | Welcome and a short how-to |
-| `/follow 06/2024` | Notices for one exam (its CEN number); RPF: `/follow RPF 01/2024` |
+| `/exam upsc` | Choose exam boards: `rrb`, `upsc`, or `defence` (only CDS and NDA from UPSC) |
+| `/follow 06/2024` | Notices for one RRB exam (its CEN number); RPF: `/follow RPF 01/2024` |
+| `/follow cds 2027` | Notices for one UPSC exam by name (the year is optional) |
 | `/region Mumbai` | Only notices from that RRB region |
 | `/category post` | Only one stage: `pre` (notifications), `exam` (admit cards), `post` (answer keys, results) |
-| `/all` | Every notice |
+| `/all` | Every notice from your boards |
 | `/list` | What you get now |
-| `/unfollow`, `/unregion` | Remove a CEN or region (`all` removes every one) |
+| `/unexam`, `/unfollow`, `/unregion` | Remove a board, exam or region (`all` removes every one) |
 | `/help` | All commands |
 | `/privacy` | What is stored about you and for how long ([PRIVACY.md](PRIVACY.md)) |
 | `/terms` | The rules and limits of this free service ([TERMS.md](TERMS.md)) |
@@ -41,8 +48,9 @@ Details in section 5. To run your own copy, read on.
 ## How it works / what you need
 
 **How it works.** Each source in `sources.yaml` is a web page with a list of
-notices. The app fetches every page on a schedule (each RRB region every 15
-minutes), picks out the notices with a CSS selector, and compares them with a
+notices, and belongs to an exam board (RRB or UPSC). The app fetches every page on a
+schedule (each source every 15 minutes), picks out the notices (with a CSS selector,
+or for UPSC from the data embedded in the page), and compares them with a
 SQLite database of notices it has already seen. A new notice is sent to Telegram
 at once and marked as alerted only after Telegram confirms delivery. Bot
 commands arrive by long polling, so the app needs no open ports and no web
@@ -139,7 +147,8 @@ python -m exam_alert --console         :: print alerts here instead of sending t
   `Appeared on: Chandigarh, Mumbai, Patna +18 more` (or `All 21 regions`).
   The database still keeps one row per region.
 - **Each alert shows:** title, category (the tab it was under: Pre-exam / Exam /
-  Post-exam), a direct link, the regions, and when it was found (IST).
+  Post-exam), a direct link, the regions, and when it was found (IST). A UPSC alert
+  shows `Board: UPSC` instead of regions, and its category is read from the title.
 - **Timing.** The 21 regions are on one server, so they are checked one at a
   time, about every 43 seconds, each region once every 15 minutes (never a burst
   of requests, and at least 2 seconds between requests to the same server).
@@ -159,7 +168,7 @@ python -m exam_alert --console         :: print alerts here instead of sending t
 - **Updates.** RRB often adds a new line that reuses the link of an older line
   with a newer date, e.g. `(06/2024) Document Verification (21-11-2026)` next to
   the same link dated 15-11-2026. Such alerts get the line
-  `🔄 Update: previous entry 15 Nov 2026` (the most recent older date for that
+  `Update: previous entry 15 Nov 2026` (the most recent older date for that
   link on that region's page), so you can tell an update from a brand-new notice.
 - **Batching.** Notices found in the same check go into as few messages as
   possible, each under Telegram's 4,096-character limit (with room left for the
@@ -191,12 +200,15 @@ People talk to the bot in a private chat. Groups and channels are ignored.
 |---|---|
 | `/start` | Welcome and a short how-to |
 | `/help` | All commands |
-| `/follow 06/2024` | Notices for that CEN (up to 20; several at once: `/follow 06/2024 07/2024`). RPF notices number their CENs separately: `/follow RPF 01/2024` |
-| `/unfollow 06/2024` | Stop following it (`/unfollow all`: every CEN) |
-| `/region Mumbai` | Only notices from that region. Case doesn't matter; close misspellings get a suggestion ("Did you mean: Mumbai?"); old names like Bangalore or Trivandrum work. Several: `/region Mumbai, Patna` |
+| `/exam upsc` | Choose exam boards: `rrb`, `upsc`, `defence`. Several: `/exam rrb upsc`; `/exam all`; `/exam` alone lists them and shows yours. If you weren't getting anything yet, `/exam upsc` means "every UPSC notice"; otherwise it adds UPSC to what you have |
+| `/unexam rrb` | Remove a board (`/unexam all`) |
+| `/follow 06/2024` | Notices for that RRB CEN (several at once: `/follow 06/2024 07/2024`). RPF notices number their CENs separately: `/follow RPF 01/2024` |
+| `/follow cds 2027` | Notices for a UPSC exam by name: `cse` (or `ias`), `cds`, `nda`, `capf`, `ifos`, `ese`, `cms`, `ies/iss`, `geo`. The year is optional. Up to 20 follows in all (CENs and exams) |
+| `/unfollow 06/2024` | Stop following it (`/unfollow cds` also stops `cds 2027`; `/unfollow all`: every one) |
+| `/region Mumbai` | Only RRB notices from that region. Case doesn't matter; close misspellings get a suggestion ("Did you mean: Mumbai?"); old names like Bangalore or Trivandrum work. Several: `/region Mumbai, Patna` |
 | `/unregion Mumbai` | Remove a region (`/unregion all`) |
-| `/category pre\|exam\|post` | Only that stage: pre = notifications, applications; exam = admit cards, city intimation; post = answer keys, results. Several: `/category exam post`; `/category all` for every stage |
-| `/all` | Every notice (clears the filters above) |
+| `/category pre\|exam\|post` | Only that stage: pre = notifications, applications; exam = admit cards, city intimation, interviews; post = answer keys, results. Several: `/category exam post`; `/category all` for every stage |
+| `/all` | Every notice from your boards (clears the filters above) |
 | `/list` | What you get now |
 | `/stop` | Deletes everything stored about you and stops all messages |
 | `/privacy` | Short privacy summary and a link to [PRIVACY.md](PRIVACY.md) |
@@ -207,17 +219,38 @@ unofficial. `/privacy` and `/terms` also work for chats that aren't allowed yet 
 store nothing). If you run your own copy, change the links and contact address at the
 top of `exam_alert/commands.py`, and the two files, to your own.
 
-**Matching.** A notice goes to a person if it matches **all** the filters they
-set: `/follow 06/2024` + `/region Mumbai` = only 06/2024 notices from Mumbai.
-The CEN is read from the title, e.g. `(06/2024) Document Verification (...)`.
-Someone who hasn't set any filter (and hasn't used `/all`) gets nothing yet.
+**Exam boards.** Each source belongs to a board (`board:` in `sources.yaml`): `rrb` or
+`upsc`. People pick boards with `/exam`; `defence` is not a board of its own but the
+defence officer exams of UPSC (CDS and NDA & NA), so `/exam defence` gives those
+without the rest of UPSC. New people start on RRB, as the bot always did, and
+everyone who used the bot before boards existed was moved to exactly RRB (database
+v6), so nobody gets another board's notices without asking for it.
+
+**Matching.** A notice goes to a person if it is on one of their boards and matches
+**all** the filters they set that apply to its board:
+`/follow 06/2024` + `/region Mumbai` = only 06/2024 notices from Mumbai.
+
+- The CEN is read from the title, e.g. `(06/2024) Document Verification (...)`, and
+  only on RRB notices (UPSC titles have numbers like "Notice No. 04/2027" that are not CENs).
+- A UPSC exam is recognised by its name in the title ("Combined Defence Services
+  Examination (I), 2027" is `cds` and `cds 2027`).
+- Follows narrow down only their own board: with `/exam rrb upsc` and `/follow cds`,
+  you get every RRB notice and only the CDS ones from UPSC. An exam followed by name
+  reaches you even if its board isn't one of yours.
+- `/region` applies only to RRB notices.
+- `/category` applies on every board. UPSC has no tabs, so its stage is read from the
+  title ("Final Result", "e-Admit Card", "Examination Notification", ...). A UPSC notice
+  whose stage can't be told is still sent to people who set `/category`, rather than
+  silently missed.
+
+Someone who hasn't set any filter (and hasn't used `/all` or `/exam`) gets nothing yet.
 People only get notices found after they joined.
 
 **The owner** (the chat in `TELEGRAM_CHAT_ID`) always gets every notice, the
 health warnings and the 9:00 check-in, whatever their own filters say. Nobody
 else ever gets health messages. The check-in also counts users and the alert
 messages sent to them (that line is left out while nobody else uses the bot).
-The owner's own `/follow`, `/region`, `/category` and `/stop` never reduce what
+The owner's own `/exam`, `/follow`, `/region`, `/category` and `/stop` never reduce what
 the owner gets; they only change what `/list` shows.
 
 **Owner commands.** Only the owner can use these. For anyone else they behave
@@ -661,10 +694,14 @@ Add an entry to `sources.yaml`:
 ```yaml
   - name: Some Board          # unique; stored in the database, don't rename later
     label: Some Board         # short name shown in alerts
+    board: rrb                # exam board, a key of BOARDS in exam_alert/boards.py
     url: https://example.gov.in/notices
     selector: "ul.latest-news li"   # one element per notice
     check_interval_minutes: 30
 ```
+
+A new board needs an entry in `BOARDS` in `exam_alert/boards.py` (and, for following
+its exams by name, entries in `EXAMS`).
 
 Open the page in a browser, right-click a notice, choose **Inspect**, and pick a
 selector that matches every notice row. If a site can't be handled by a
@@ -710,8 +747,14 @@ selector, write a custom adapter (see `exam_alert/adapters/__init__.py`).
 - Someone who joins gets only notices found after that. A person filtering by
   region gets a notice when it first appears on one of *their* regions, even if
   other regions had it earlier.
-- A title without a CEN in it (rare) never matches `/follow`; use `/region`,
-  `/category` or `/all` for those.
+- An RRB title without a CEN in it (rare) never matches `/follow`; use `/region`,
+  `/category` or `/all` for those. A UPSC title that doesn't name a known exam (for
+  example a recruitment for a ministry post) never matches `/follow`; `/exam upsc` gets it.
+- UPSC is read from the data embedded in its home page (the site relaunched in Nov 2026).
+  If UPSC changes that, the page shows no notices, which counts as a failed check: the
+  owner gets the usual warning after a few in a row.
+- The UPSC list has no tabs, so its stage (pre, exam, post) is guessed from words in the
+  title and can be wrong or missing.
 
 ## License
 

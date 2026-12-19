@@ -148,7 +148,7 @@ def test_region_list_formatting():
 
 def test_blocks_are_packed_into_few_messages_under_the_limit():
     # Hindi + emoji: emoji count double in Telegram's UTF-16 length.
-    blocks = [Block(f"📌 <b>परिणाम सूचना {i}</b> " + "x" * 300, notice_ids=[i], is_notice=True)
+    blocks = [Block(f"<b>परिणाम सूचना {i}</b> " + "x" * 300, notice_ids=[i], is_notice=True)
               for i in range(60)]
     messages = pack_messages(blocks)
     assert all(utf16_len(m.text) <= MESSAGE_LIMIT for m in messages)
@@ -157,13 +157,13 @@ def test_blocks_are_packed_into_few_messages_under_the_limit():
     # As few messages as possible: each one (except the last) is nearly full.
     total = sum(utf16_len(b.text) + 2 for b in blocks)
     assert len(messages) <= total // (MESSAGE_LIMIT - 400) + 1
-    assert messages[0].text.startswith("🔔 <b>") and f"(part 1/{len(messages)})" in messages[0].text
+    assert messages[0].text.startswith("<b>") and f"(part 1/{len(messages)})" in messages[0].text
 
 
 def test_single_small_batch_is_one_message_without_part_numbers():
     messages = pack_messages([Block("a", is_notice=True), Block("b", is_notice=True)])
     assert len(messages) == 1
-    assert messages[0].text.startswith("🔔 <b>2 new notices</b>\n\n")
+    assert messages[0].text.startswith("<b>2 new notices</b>\n\n")
     assert "part" not in messages[0].text
 
 
@@ -185,10 +185,10 @@ def test_national_notice_becomes_one_alert_listing_all_regions(store):
 
     assert report.messages_sent == 1 and report.notices_alerted == 1
     text = notifier.sent[0]
-    assert text.count("📌") == 1
+    assert text.count("Link: ") == 1
     assert "(07/2026) Exam Results (16-11-2026)" in text
-    assert "📍 Appeared on: All 21 regions" in text
-    assert "🗂 Post-exam" in text
+    assert "Appeared on: All 21 regions" in text
+    assert "Stage: Post-exam" in text
     assert 'href="https://rrb.indianrailways.gov.in/getdata?loc=ahmedabad&amp;cenum=07/2026' in text
     assert "IST" in text
     assert sent(store) == 21           # every region row is tracked as sent
@@ -290,9 +290,9 @@ def test_new_region_after_three_hours_gets_a_short_separate_alert(store):
     assert notifier.edits == [] and len(notifier.sent) == 2
     assert report.late_regions == 1 and report.merged == 0
     late = notifier.sent[1]
-    assert late.startswith("🔔 <b>1 notice on a new region</b>")
-    assert "➕ New region for a notice first alerted" in late
-    assert "📍 Appeared on: Ranchi" in late and "Patna" not in late
+    assert late.startswith("<b>1 notice on a new region</b>")
+    assert "New region for a notice first alerted" in late
+    assert "Appeared on: Ranchi" in late and "Patna" not in late
     assert "loc=ranchi" in late                       # that region's own link
     assert sent(store) == 2
 
@@ -370,7 +370,7 @@ def test_redated_link_says_update_with_the_most_recent_older_date(store):
     store.add_new([Notice("(06/2024) Document Verification (21-11-2026)", LINK, "RRB Siliguri")])
     notifier = FakeNotifier()
     dispatch(store, notifier, SOURCES, ACCESS)
-    assert "🔄 Update: previous entry 15 Nov 2026" in notifier.sent[0]
+    assert "Update: previous entry 15 Nov 2026" in notifier.sent[0]
     assert notifier.sent[0].count("Update:") == 1
 
 
@@ -553,7 +553,7 @@ def test_permanently_rejected_message_does_not_block_the_others(store):
 # --- health messages ------------------------------------------------------
 
 def test_notice_and_health_messages_are_sent_separately(store):
-    store.enqueue("heartbeat", detail="💓 check-in", wait_for_cycle=False)
+    store.enqueue("heartbeat", detail="Daily check-in", wait_for_cycle=False)
     store.add_new(national("CEN 03/2026 Result", regions=["Mumbai"]))
     notifier = FakeNotifier()
     dispatch(store, notifier, SOURCES, ACCESS)

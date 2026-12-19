@@ -41,7 +41,7 @@ def test_start_creates_the_user_and_explains(bot, store):
 
 def test_follow_and_unfollow(bot, store):
     reply = bot.handle(ALICE, "/follow 06/2024")
-    assert "✅ Following 06/2024" in reply and "CEN: 06/2024 (1/20)" in reply
+    assert "Following 06/2024" in reply and "CEN: 06/2024 (1/20)" in reply
     bot.handle(ALICE, "/follow CEN 7/2024, RPF 01/2024 06/2024")
     assert filters(store, ALICE).cens == ["06/2024", "07/2024", "RPF 01/2024"]
     assert "already follow" in bot.handle(ALICE, "/follow 06/2024")
@@ -53,8 +53,8 @@ def test_follow_and_unfollow(bot, store):
 
 
 def test_follow_errors_are_friendly_and_change_nothing(bot, store):
-    assert "Which CEN?" in bot.handle(ALICE, "/follow")
-    assert "couldn't read “NTPC” as a CEN" in bot.handle(ALICE, "/follow NTPC")
+    assert "Which exam?" in bot.handle(ALICE, "/follow")
+    assert "couldn't read “NTPC” as an exam" in bot.handle(ALICE, "/follow NTPC")
     assert "couldn't read" in bot.handle(ALICE, "/follow 06/2024 banana")
     assert store.get_user(ALICE) is None
     # Echoed text is escaped, so it can't break the HTML of the reply.
@@ -70,7 +70,7 @@ def test_at_most_20_follows(bot, store):
 
 
 def test_region_matching_is_case_insensitive_with_suggestions(bot, store):
-    assert "✅ Added Mumbai" in bot.handle(ALICE, "/region mUMBAI")
+    assert "Added Mumbai" in bot.handle(ALICE, "/region mUMBAI")
     bot.handle(ALICE, "/region RRB Patna, bangalore")          # source name, old city name
     assert filters(store, ALICE).regions == ["RRB Mumbai", "RRB Patna", "RRB Bengaluru"]
     assert "Did you mean: Mumbai" in bot.handle(ALICE, "/region Mumbia")

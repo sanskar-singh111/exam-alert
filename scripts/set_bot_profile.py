@@ -24,26 +24,29 @@ from dotenv import load_dotenv
 ROOT = Path(__file__).resolve().parent.parent
 
 SHORT_DESCRIPTION = (
-    "Unofficial alerts for new RRB exam notices: results, answer keys, admit cards. "
-    "Not linked to RRB or Indian Railways."
+    "Unofficial alerts for new RRB and UPSC exam notices: results, answer keys, admit cards. "
+    "Not linked to RRB or UPSC."
 )
 
 DESCRIPTION = (
-    "Get a Telegram message when a new notice appears on the RRB regional websites: "
-    "results, answer keys, admit cards, notifications.\n\n"
-    "Unofficial: not affiliated with RRB, Indian Railways or any government body. "
-    "Always confirm on the official RRB website.\n\n"
+    "Get a Telegram message when a new notice appears on the RRB regional websites or the UPSC "
+    "website: results, answer keys, admit cards, notifications. Choose RRB, UPSC or only the "
+    "defence exams (CDS, NDA) with /exam.\n\n"
+    "Unofficial: not affiliated with RRB, UPSC, Indian Railways or any government body. "
+    "Always confirm on the official website.\n\n"
     "Free, no guarantee of delivery or timing. Send /start to begin; "
     "/privacy and /terms explain what is stored and the limits."
 )
 
 COMMANDS = [
     ("start", "Start and see how it works"),
-    ("follow", "Notices for one exam, e.g. /follow 06/2024"),
-    ("region", "Only notices from a region, e.g. /region Mumbai"),
+    ("exam", "Choose exam boards: /exam upsc, /exam defence"),
+    ("follow", "One exam: /follow 06/2024 (RRB) or /follow cds"),
+    ("region", "Only RRB notices from a region, e.g. /region Mumbai"),
     ("category", "Only one stage: pre, exam or post"),
-    ("all", "Every notice"),
+    ("all", "Every notice from your boards"),
     ("list", "What you get now"),
+    ("unexam", "Remove an exam board"),
     ("unfollow", "Stop following an exam"),
     ("unregion", "Remove a region"),
     ("help", "All commands"),

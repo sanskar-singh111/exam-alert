@@ -2,6 +2,8 @@
 #
 #   name      unique ID; it is stored in the database, so don't rename it.
 #   label     optional short name used in alerts ("Appeared on: Chandigarh, ...").
+#   board     optional exam board, "rrb" (default) or "upsc". People choose boards with /exam;
+#             everyone who used the bot before boards existed gets RRB only.
 #   selector  CSS selector matching ONE element per notice. If it matches an <a>,
 #             that link is used; otherwise the first <a href> inside it.
 #   categories optional {container selector: category}. A notice inside a matching
@@ -19,6 +21,7 @@
 # scheduler spreads them out: one request about every 43 seconds, never a burst.
 
 defaults:
+  board: rrb
   adapter: html_list
   selector: "#nav-tabContent li a"
   check_interval_minutes: 15
@@ -152,4 +155,16 @@ sources:
     label: Thiruvananthapuram
     url: https://rrb.indianrailways.gov.in/thiruvananthapuram
     selector: "#nav-tabContent li a"
+    check_interval_minutes: 15
+
+  # UPSC: the "What's New" list on the home page of the site relaunched in Nov 2026.
+  # The page is a Next.js app; the upsc_whats_new adapter reads the list from the data
+  # embedded in the page (no browser needed), so `selector` and `categories` from the
+  # defaults above are not used. Checked from the VM on 2026-12-19: HTTP 200, valid SSL,
+  # no robots.txt rules, 55 items each with a title, date and stable link.
+  - name: UPSC
+    label: UPSC
+    board: upsc
+    adapter: upsc_whats_new
+    url: https://www.upsc.gov.in/home/
     check_interval_minutes: 15

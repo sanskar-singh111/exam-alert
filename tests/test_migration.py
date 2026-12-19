@@ -6,7 +6,7 @@ from pathlib import Path
 
 import pytest
 
-from exam_alert.alerts import dispatch, render_alert
+from exam_alert.alerts import Catalog, dispatch, render_alert
 from exam_alert.models import Notice, group_key, notice_hash, utc_now
 from exam_alert.storage import SCHEMA_VERSION, MigrationError, NoticeStore
 from exam_alert.subscriptions import Access, Filters
@@ -41,7 +41,7 @@ def make_v3_db(path: Path) -> None:
     for mid, key, sent_at, edits in ((39, "(08/2025) exam results (27-11-2026)", RECENT, 1),
                                      (30, "(02/2024) selection list (26-11-2026)", OLD, 0)):
         conn.execute("INSERT INTO alert_messages (message_id, header, group_keys, sent_at, last_text, edit_count)"
-                     " VALUES (?, ?, ?, ?, ?, ?)", (mid, "🔔 <b>1 new notice</b>", f'["{key}"]', sent_at,
+                     " VALUES (?, ?, ?, ?, ?, ?)", (mid, "<b>1 new notice</b>", f'["{key}"]', sent_at,
                                                     "old text", edits))
     for src in SOURCES:
         conn.execute("INSERT INTO sources (name, baseline_done, last_checked_at) VALUES (?, 1, ?)",
@@ -95,9 +95,9 @@ def test_after_migration_nothing_is_realerted_and_edits_still_work(tmp_path):
     with NoticeStore(db, owner_chat_id=OWNER) as s:
         access = Access(owner=OWNER, allowed=frozenset({2001}))
         s.save_user(2001, Filters(all=True))
-        labels = {src.name: src.label for src in SOURCES}
+        catalog = Catalog.from_sources(SOURCES)
         for msg in s.editable_alert_messages(sent_after=NOW - timedelta(hours=3)):   # as Telegram shows it
-            text = render_alert(s, msg, labels, [src.name for src in SOURCES], len(SOURCES))
+            text = render_alert(s, msg, catalog)
             with s.conn:
                 s.conn.execute("UPDATE alert_messages SET last_text = ? WHERE message_id = ?", (text, msg.message_id))
         n = FakeNotifier()

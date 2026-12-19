@@ -85,7 +85,7 @@ def heartbeat_text(store: NoticeStore, sources: list[SourceConfig], now: datetim
     local = now.astimezone(IST)
     late = local.hour > HEARTBEAT_HOUR_IST or (local.hour == HEARTBEAT_HOUR_IST and local.minute >= 5)
     lines = [
-        f"💓 <b>Daily check-in</b>, {local:%d %b %Y}"
+        f"<b>Daily check-in</b>, {local:%d %b %Y}"
         + (f" (sent late at {int(local.strftime('%I'))}:{local:%M %p}; the app wasn't running at 9:00)"
            if late else ""),
         f"Last 24 h: {st['checks']:,} checks ({st['checks_failed']:,} failed), "

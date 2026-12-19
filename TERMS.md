@@ -6,11 +6,11 @@ These terms are for the Telegram bot **ResultPing**
 ## Unofficial
 
 ResultPing is a free, personal project. It is **not affiliated with** the Railway
-Recruitment Boards (RRB), Indian Railways or any government body, and it does not speak
-for them. It only reads the public RRB websites and tells you when something new appears
-there.
+Recruitment Boards (RRB), the Union Public Service Commission (UPSC), Indian Railways or
+any government body, and it does not speak for them. It only reads the public RRB and
+UPSC websites and tells you when something new appears there.
 
-**Always confirm a notice on the official RRB website** before you act on it.
+**Always confirm a notice on the official website** (RRB or UPSC) before you act on it.
 
 ## No guarantee
 
@@ -19,7 +19,7 @@ The bot is provided as it is, for free. It tries to send every new notice within
 
 - a notice reaches you at all, or on time
 - the title, link or region in a message is correct
-- the bot keeps running (the RRB websites change and go down, and the server or
+- the bot keeps running (the RRB and UPSC websites change and go down, and the server or
   Telegram can fail)
 
 Don't rely on this bot alone for dates, deadlines or results.

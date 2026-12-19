@@ -8,6 +8,8 @@ import re
 import threading
 from dataclasses import dataclass, field
 
+from .boards import DEFAULT_BOARD, GROUPS, exam_board, exams_in_title, has_regions, is_in_group
+
 MAX_FOLLOWS = 20
 
 # Category keys users pick with /category, and the start of the category name in
@@ -62,39 +64,78 @@ def category_key(category: str | None) -> str | None:
 
 @dataclass
 class Filters:
-    """What one user asked for. Empty and all=False means they get nothing yet."""
+    """What one user asked for. Nothing set and all=False means they get nothing yet.
+
+    `boards` is the exam boards they want (RRB, UPSC, the defence group); everyone
+    who used the bot before boards existed has exactly ["rrb"]. The other filters
+    narrow those boards down. Follows narrow only their own board: CENs are RRB
+    exams, named exams belong to their board, and a followed exam reaches them
+    even from a board they didn't pick. Regions only exist on RRB.
+    """
     all: bool = False
-    cens: list[str] = field(default_factory=list)
-    regions: list[str] = field(default_factory=list)      # source names from sources.yaml
+    cens: list[str] = field(default_factory=list)         # RRB CENs, e.g. '06/2024'
+    regions: list[str] = field(default_factory=list)      # source names of RRB regions
     categories: list[str] = field(default_factory=list)   # keys of CATEGORY_KEYS
+    boards: list[str] = field(default_factory=lambda: [DEFAULT_BOARD])
+    exams: list[str] = field(default_factory=list)        # named exams, e.g. 'upsc:cds:2027'
 
     @property
     def active(self) -> bool:
-        return self.all or bool(self.cens or self.regions or self.categories)
+        return self.all or bool(self.cens or self.exams or self.regions or self.categories)
 
-    def matches(self, title: str, source: str, category: str | None) -> bool:
-        """A notice matches if it passes EVERY filter the user set (/all: no filter)."""
+    @property
+    def follows(self) -> int:
+        return len(self.cens) + len(self.exams)
+
+    def covers(self, board: str, title: str) -> bool:
+        """True if the notice is on one of the boards (or groups) this user picked."""
+        if board in self.boards:
+            return True
+        return any(g in self.boards and is_in_group(g, title, board) for g in GROUPS)
+
+    def matches(self, title: str, source: str, category: str | None, board: str = DEFAULT_BOARD) -> bool:
+        """A notice matches if it is on their boards (or a followed exam) and passes every filter
+        they set for its board (/all: no filter)."""
+        cen_hit = bool(self.cens) and board == DEFAULT_BOARD and bool(cens_in_title(title) & set(self.cens))
+        exam_hit = bool(self.exams) and bool(exams_in_title(title, board) & set(self.exams))
+        followed = cen_hit or exam_hit
+        if not (followed or self.covers(board, title)):
+            return False
         if self.all:
             return True
         if not self.active:
             return False
-        if self.cens and not (cens_in_title(title) & set(self.cens)):
+        # Follows narrow down their own board only (CENs exist only on RRB).
+        board_follows = (bool(self.cens) and board == DEFAULT_BOARD) or \
+            any(exam_board(e) == board for e in self.exams)
+        if board_follows and not followed:
             return False
-        if self.regions and source not in self.regions:
+        if self.regions and has_regions(board) and source not in self.regions:
             return False
-        if self.categories and category_key(category) not in self.categories:
-            return False
+        if self.categories:
+            key = category_key(category)
+            if key is None:
+                # RRB notices always have a stage (the tab they're under). On other boards a
+                # notice whose stage can't be told is sent rather than silently missed.
+                if board == DEFAULT_BOARD:
+                    return False
+            elif key not in self.categories:
+                return False
         return True
 
     def to_json(self) -> str:
         return json.dumps({"all": self.all, "cens": self.cens, "regions": self.regions,
-                           "categories": self.categories}, separators=(",", ":"))
+                           "categories": self.categories, "boards": self.boards, "exams": self.exams},
+                          separators=(",", ":"))
 
     @classmethod
     def from_json(cls, text: str | None) -> "Filters":
         d = json.loads(text or "{}")
+        # Filters saved before boards existed were RRB-only, and stay so.
+        boards = list(d["boards"]) if isinstance(d.get("boards"), list) else [DEFAULT_BOARD]
         return cls(all=bool(d.get("all")), cens=list(d.get("cens") or []),
-                   regions=list(d.get("regions") or []), categories=list(d.get("categories") or []))
+                   regions=list(d.get("regions") or []), categories=list(d.get("categories") or []),
+                   boards=boards, exams=list(d.get("exams") or []))
 
 
 class AccessError(ValueError):

@@ -42,4 +42,4 @@ def build_adapter(config: "SourceConfig", fetcher: "Fetcher") -> "Adapter":
 
 
 # Import adapter modules so their @register decorators run.
-from . import html_list  # noqa: E402,F401
+from . import html_list, upsc  # noqa: E402,F401

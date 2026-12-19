@@ -64,7 +64,7 @@ class HtmlListAdapter(Adapter):
             url = requote_uri(urljoin(base_url, href))  # e.g. spaces -> %20
             category = next((containers[id(p)] for p in el.parents if id(p) in containers), None)
             notice = Notice(title=title, url=url, source=self.config.name,
-                            seen_at=now, category=category)
+                            seen_at=now, category=category, board=self.config.board)
             if notice.hash in seen:  # same item rendered twice on one page
                 continue
             seen.add(notice.hash)

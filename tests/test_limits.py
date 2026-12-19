@@ -46,7 +46,7 @@ def test_start_help_and_welcome_say_the_bot_is_unofficial(store):
     bot = CommandHandler(store, SOURCES, Access(owner=OWNER, allowed=frozenset({ALICE})))
     for reply in (bot.handle(ALICE, "/start"), bot.handle(ALICE, "/help"), WELCOME_ALLOWED):
         assert reply.endswith(UNOFFICIAL)
-    assert "not affiliated with RRB, Indian Railways or any government body" in UNOFFICIAL
+    assert "not affiliated with RRB, UPSC, Indian Railways or any government body" in UNOFFICIAL
     assert "/privacy" in bot.handle(ALICE, "/help") and "/terms" in bot.handle(ALICE, "/help")
 
 
@@ -219,3 +219,17 @@ def test_a_page_that_goes_empty_counts_as_failed_and_warns_once(tmp_path):
     result = run_once(sources, store, fetcher, force=True)[0]
     assert result.error is None and result.new == []
     assert [item.kind for item in store.pending_outbox()] == ["source_recovered"]
+
+
+# --- plain text style ---------------------------------------------------------
+
+def test_no_emojis_or_em_dashes_in_anything_users_read():
+    """Bot messages, alerts, profile texts and the docs use plain text labels only."""
+    import re
+    from exam_alert import PROJECT_ROOT
+    banned = re.compile("[\u2014\u2139\u26a0\u2705\u2795\ufe0f\u2600-\u27bf\U0001f300-\U0001faff]")
+    files = sorted((PROJECT_ROOT / "exam_alert").rglob("*.py")) + [
+        PROJECT_ROOT / name for name in ("scripts/set_bot_profile.py", "README.md", "PRIVACY.md", "TERMS.md")]
+    found = [f"{f.name}:{n}: {line.strip()}" for f in files
+             for n, line in enumerate(f.read_text(encoding="utf-8").splitlines(), 1) if banned.search(line)]
+    assert found == []

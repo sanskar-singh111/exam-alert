@@ -1,8 +1,8 @@
 """Turn pending notices into Telegram messages and deliver them safely.
 
 Delivery rules:
-- Notices with the same normalised title are ONE alert listing every region
-  they appeared on. Per-region rows stay in the DB.
+- Notices with the same normalised title on the same board are ONE alert
+  listing every region they appeared on. Per-region rows stay in the DB.
 - A new notice is sent as soon as it is first seen on any region; nothing
   waits for the other regions.
 - When the same notice then shows up on more regions, the message already
@@ -31,6 +31,7 @@ from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta
 from zoneinfo import ZoneInfo
 
+from .boards import BOARDS, DEFAULT_BOARD, board_label, has_regions
 from .config import SourceConfig
 from .models import title_date, utc_now
 from .storage import AlertMessage, NoticeStore, OutboxItem, StoredNotice, User
@@ -46,6 +47,31 @@ STALE_HEARTBEAT = timedelta(hours=12)
 EDIT_MIN_GAP = timedelta(minutes=2)    # at most one edit per message in this time
 EDIT_WINDOW = timedelta(hours=3)       # no edits after this long since the message was sent
 REGION_GROWTH_RESERVE = 60             # room left per notice for its region list to grow by edits
+
+
+# --- the sources, by board -------------------------------------------------
+
+@dataclass
+class Catalog:
+    """What alerts need to know about the configured sources."""
+    labels: dict[str, str]          # source name -> short label ("Mumbai", "UPSC")
+    order: list[str]                # source names in config order
+    boards: dict[str, str]          # source name -> board
+    region_totals: dict[str, int]   # board -> number of its sources ("All 21 regions")
+
+    @classmethod
+    def from_sources(cls, sources: list[SourceConfig]) -> "Catalog":
+        totals: dict[str, int] = {}
+        for s in sources:
+            totals[s.board] = totals.get(s.board, 0) + 1
+        return cls(labels={s.name: s.label or s.name for s in sources}, order=[s.name for s in sources],
+                   boards={s.name: s.board for s in sources}, region_totals=totals)
+
+    def board_of(self, source: str) -> str:
+        """A source no longer in sources.yaml: RRB if it was an RRB region, else no board."""
+        if source in self.boards:
+            return self.boards[source]
+        return DEFAULT_BOARD if source.startswith("RRB ") else ""
 
 
 # --- grouping -------------------------------------------------------------
@@ -131,20 +157,25 @@ def format_regions(labels: list[str], total_sources: int) -> str:
     return f"{shown} +{extra} more" if extra > 0 else shown
 
 
-def format_group(g: NoticeGroup, labels: dict[str, str], total_sources: int) -> str:
+def format_group(g: NoticeGroup, catalog: Catalog) -> str:
     title = g.title if len(g.title) <= MAX_TITLE_CHARS else g.title[:MAX_TITLE_CHARS - 1] + "…"
-    lines = [f"📌 <b>{html.escape(title)}</b>"]
+    lines = [f"<b>{html.escape(title)}</b>"]
     if g.first_alerted:
-        lines.append(f"➕ New region for a notice first alerted {fmt_ist(g.first_alerted)}")
+        lines.append(f"New region for a notice first alerted {fmt_ist(g.first_alerted)}")
     if g.category:
-        lines.append(f"🗂 {html.escape(g.category)}")
+        lines.append(f"Stage: {html.escape(g.category)}")
     if g.previous_entry:
         d = g.previous_entry
-        lines.append(f"🔄 Update: previous entry {d.day} {d:%b %Y}")
-    lines.append(f'🔗 <a href="{html.escape(g.url, quote=True)}">Open notice</a>')
-    region_labels = [labels.get(s, s) for s in g.sources]
-    lines.append(f"📍 Appeared on: {html.escape(format_regions(region_labels, total_sources))}")
-    lines.append(f"🕒 Found {fmt_ist(g.first_seen)}")
+        lines.append(f"Update: previous entry {d.day} {d:%b %Y}")
+    lines.append(f'Link: <a href="{html.escape(g.url, quote=True)}">Open notice</a>')
+    board = catalog.board_of(g.first_source)
+    if has_regions(board) or board not in BOARDS:
+        region_labels = [catalog.labels.get(s, s) for s in g.sources]
+        total = catalog.region_totals.get(board, 0)
+        lines.append(f"Appeared on: {html.escape(format_regions(region_labels, total))}")
+    else:
+        lines.append(f"Board: {html.escape(board_label(board))}")
+    lines.append(f"Found: {fmt_ist(g.first_seen)}")
     return "\n".join(lines)
 
 
@@ -154,10 +185,10 @@ def format_outbox(item: OutboxItem, labels: dict[str, str]) -> str:
     if item.kind == "source_down":
         since = fmt_ist(datetime.fromisoformat(info["since"])) if info.get("since") else "?"
         error = html.escape(str(info.get("error", ""))[:300])
-        return (f"⚠️ <b>{name} is failing</b>: {info.get('failures')} checks in a row since {since}.\n"
+        return (f"Warning: <b>{name} is failing</b>: {info.get('failures')} checks in a row since {since}.\n"
                 f"Last error: {error}\nYou'll get one message when it recovers.")
     if item.kind == "source_recovered":
-        return f"✅ <b>{name} is working again</b> after {info.get('failures')} failed checks."
+        return f"Recovered: <b>{name} is working again</b> after {info.get('failures')} failed checks."
     return item.detail or ""   # heartbeat: pre-formatted
 
 
@@ -204,11 +235,11 @@ def pack_messages(blocks: list[Block], limit: int = MESSAGE_LIMIT) -> list[Messa
     for i, chunk in enumerate(chunks, 1):
         notices = sum(b.is_notice for b in chunk)
         if notices and all(b.is_late for b in chunk):
-            header = f"🔔 <b>{notices} notice{'s' if notices != 1 else ''} on a new region</b>"
+            header = f"<b>{notices} notice{'s' if notices != 1 else ''} on a new region</b>"
         elif notices:
-            header = f"🔔 <b>{notices} new notice{'s' if notices != 1 else ''}</b>"
+            header = f"<b>{notices} new notice{'s' if notices != 1 else ''}</b>"
         else:
-            header = "ℹ️ <b>exam-alert</b>"
+            header = "<b>exam-alert</b>"
         if len(chunks) > 1:
             header += f" (part {i}/{len(chunks)})"
         text = header + "\n\n" + "\n\n".join(b.text for b in chunk)
@@ -235,12 +266,12 @@ class DispatchReport:
     errors: list[str] = field(default_factory=list)
 
 
-def recipients(row: StoredNotice, users: list[User], access: Access) -> list[int]:
+def recipients(row: StoredNotice, users: list[User], access: Access, board: str = DEFAULT_BOARD) -> list[int]:
     """Chats that get this row: the owner always, plus every allowed user whose filters match."""
     chats = [access.owner]
     for u in users:
         if u.chat_id != access.owner and not u.blocked and access.can_use(u.chat_id) \
-                and u.filters.matches(row.title, row.source, row.category):
+                and u.filters.matches(row.title, row.source, row.category, board):
             chats.append(u.chat_id)
     return chats
 
@@ -251,8 +282,8 @@ def dispatch(store: NoticeStore, notifier: Notifier, sources: list[SourceConfig]
     report = DispatchReport()
     if max_wait is None:
         max_wait = timedelta(minutes=2 * max((s.check_interval_minutes for s in sources), default=15))
-    labels = {s.name: s.label or s.name for s in sources}
-    order = [s.name for s in sources]
+    catalog = Catalog.from_sources(sources)
+    labels = catalog.labels
     last_checked = {s.name: store.last_checked(s.name) for s in sources}
 
     # 1. Hand out new rows to the chats that want them. A title that existed before
@@ -265,7 +296,7 @@ def dispatch(store: NoticeStore, notifier: Notifier, sources: list[SourceConfig]
             if seen and "done" not in seen:
                 silent.append(r.id)
             else:
-                deliver[r.id] = recipients(r, users, access)
+                deliver[r.id] = recipients(r, users, access, catalog.board_of(r.source))
         return silent, deliver
 
     store.drop_orphan_deliveries()
@@ -279,8 +310,7 @@ def dispatch(store: NoticeStore, notifier: Notifier, sources: list[SourceConfig]
             if user is None or user.blocked or not access.can_use(chat):
                 store.drop_pending(chat)   # e.g. removed from ALLOWED_CHAT_IDS meanwhile
                 continue
-        connection_ok = _deliver_to_chat(store, notifier, chat, labels, order, len(sources), now, report,
-                                         access.owner)
+        connection_ok = _deliver_to_chat(store, notifier, chat, catalog, now, report, access.owner)
         if not connection_ok:
             break
 
@@ -299,13 +329,12 @@ def dispatch(store: NoticeStore, notifier: Notifier, sources: list[SourceConfig]
 
     # 4. Update the region list of recent alerts that appeared on more regions.
     if connection_ok:
-        _edit_recent_alerts(store, notifier, labels, order, len(sources), now, report, access.owner)
+        _edit_recent_alerts(store, notifier, catalog, now, report, access.owner)
     return report
 
 
-def _deliver_to_chat(store: NoticeStore, notifier: Notifier, chat: int, labels: dict[str, str],
-                     order: list[str], total_sources: int, now: datetime, report: DispatchReport,
-                     owner: int) -> bool:
+def _deliver_to_chat(store: NoticeStore, notifier: Notifier, chat: int, catalog: Catalog,
+                     now: datetime, report: DispatchReport, owner: int) -> bool:
     # Rows whose title this chat already got are tracked, not re-sent. They are
     # attached to the chat's latest alert for that title, so the edit step adds
     # their region while that alert is recent. A region seeing the title for the
@@ -343,9 +372,9 @@ def _deliver_to_chat(store: NoticeStore, notifier: Notifier, chat: int, labels: 
         log.info("Chat %s: %d row(s) are a new region for a notice alerted over %s ago; sending a separate alert",
                  chat, late, EDIT_WINDOW)
 
-    groups = group_notices(pending, order)
+    groups = group_notices(pending, catalog.order)
     annotate_groups(store, chat, groups, before=now)
-    blocks = [Block(format_group(g, labels, total_sources), notice_ids=g.row_ids, is_notice=True,
+    blocks = [Block(format_group(g, catalog), notice_ids=g.row_ids, is_notice=True,
                     is_late=g.first_alerted is not None, group_key=g.key, reserve=REGION_GROWTH_RESERVE)
               for g in groups]
     if blocks:
@@ -392,20 +421,19 @@ def _send_all(chat: int, messages: list[Message], store: NoticeStore, notifier: 
     return True
 
 
-def render_alert(store: NoticeStore, msg: AlertMessage, labels: dict[str, str], order: list[str],
-                 total_sources: int) -> str:
+def render_alert(store: NoticeStore, msg: AlertMessage, catalog: Catalog) -> str:
     """The text a sent alert message should have now, with every region seen so far."""
-    found = group_notices(store.rows_for_message(msg.chat_id, msg.message_id, msg.group_keys), order)
+    found = group_notices(store.rows_for_message(msg.chat_id, msg.message_id, msg.group_keys), catalog.order)
     annotate_groups(store, msg.chat_id, found, before=msg.sent_at)
     groups = {g.key: g for g in found}
-    blocks = [format_group(groups[k], labels, total_sources) for k in msg.group_keys if k in groups]
+    blocks = [format_group(groups[k], catalog) for k in msg.group_keys if k in groups]
     return msg.header + "\n\n" + "\n\n".join(blocks)
 
 
-def _edit_recent_alerts(store: NoticeStore, notifier: Notifier, labels: dict[str, str], order: list[str],
-                        total_sources: int, now: datetime, report: DispatchReport, owner: int) -> None:
+def _edit_recent_alerts(store: NoticeStore, notifier: Notifier, catalog: Catalog, now: datetime,
+                        report: DispatchReport, owner: int) -> None:
     for msg in store.editable_alert_messages(sent_after=now - EDIT_WINDOW):
-        text = render_alert(store, msg, labels, order, total_sources)
+        text = render_alert(store, msg, catalog)
         if text == msg.last_text:
             continue
         if utf16_len(text) > MESSAGE_LIMIT:

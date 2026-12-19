@@ -57,7 +57,7 @@ def check_source(src: SourceConfig, store: NoticeStore, fetcher: Fetcher) -> Che
             # whole page look "new" once it's fixed.
             log.warning("%s: no notices found; baseline postponed to next check", src.name)
     elif not notices:
-        # The page had notices before, so an empty one means RRB had a hiccup or
+        # The page had notices before, so an empty one means the site had a hiccup or
         # changed the layout. Count it as a failed check, so a lasting layout change
         # gives the usual single warning instead of silently stopping all alerts.
         result.error = "EmptyPage: no notices found on the page (the site layout may have changed)"

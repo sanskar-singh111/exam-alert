@@ -22,6 +22,8 @@ from datetime import datetime
 from typing import Callable
 
 from .alerts import IST, fmt_ist
+from .boards import (BOARDS, GROUPS, board_label, exam_board, exam_label, has_regions, parse_board,
+                     parse_exams)
 from .config import SourceConfig
 from .models import utc_now
 from .status import code_version, disk_free, fmt_duration, fmt_size, latest_backup, machine_uptime
@@ -60,8 +62,8 @@ PRIVACY_URL = f"{REPO_URL}/blob/main/PRIVACY.md"
 TERMS_URL = f"{REPO_URL}/blob/main/TERMS.md"
 CONTACT = "isanskarsingh06@gmail.com"
 
-UNOFFICIAL = ("ℹ️ <i>Unofficial bot: not affiliated with RRB, Indian Railways or any government body. "
-              "Always confirm on the official RRB website.</i>")
+UNOFFICIAL = ("<i>Note: this is an unofficial bot, not affiliated with RRB, UPSC, Indian Railways or any government body. "
+              "Always confirm on the official website.</i>")
 
 TOO_FAST = (f"You're sending commands very fast. Please wait a minute and try again "
             f"(the limit is {RATE_LIMIT} a minute).")
@@ -70,8 +72,8 @@ USERS_FULL = ("Sorry, this bot is full right now: it has reached the number of p
               "Please try again later.\n\n/privacy and /terms explain how the bot works.")
 
 PRIVACY_TEXT = (
-    "🔒 <b>Privacy</b>\n"
-    "• <b>Stored:</b> your chat ID, your filters (/follow, /region, /category), when you joined and "
+    "<b>Privacy</b>\n"
+    "• <b>Stored:</b> your chat ID, your filters (/exam, /follow, /region, /category), when you joined and "
     "last changed them, and whether you blocked the bot. Also which notices were sent to you, so you "
     "never get one twice. No name, username, phone number or message text.\n"
     "• <b>Why:</b> only to send you the notices you asked for. Nothing is sold or shared.\n"
@@ -83,11 +85,11 @@ PRIVACY_TEXT = (
     f"Full text: <a href=\"{PRIVACY_URL}\">PRIVACY.md</a>\nQuestions: {CONTACT}")
 
 TERMS_TEXT = (
-    "📄 <b>Terms</b>\n"
-    "• <b>Unofficial and free:</b> not affiliated with RRB, Indian Railways or any government body. "
-    "Always confirm on the official RRB website.\n"
-    "• <b>No guarantee:</b> notices can arrive late, be missed or be wrong. The bot reads the RRB "
-    "websites, which change and go down, and the server can fail. Don't rely on it alone for "
+    "<b>Terms</b>\n"
+    "• <b>Unofficial and free:</b> not affiliated with RRB, UPSC, Indian Railways or any government body. "
+    "Always confirm on the official website.\n"
+    "• <b>No guarantee:</b> notices can arrive late, be missed or be wrong. The bot reads the RRB and "
+    "UPSC websites, which change and go down, and the server can fail. Don't rely on it alone for "
     "deadlines.\n"
     "• <b>No liability</b> for missed, late or wrong notices, or anything that follows from them.\n"
     f"• <b>Fair use:</b> at most {RATE_LIMIT} commands a minute. Chats that abuse the bot may be "
@@ -96,16 +98,18 @@ TERMS_TEXT = (
 
 
 def cap_alert_text(count: int, max_users: int) -> str:
-    return (f"👥 <b>{count} of {max_users} user places are taken</b> ({count * 100 // max_users}%). "
+    return (f"<b>{count} of {max_users} user places are taken</b> ({count * 100 // max_users}%). "
             f"At {max_users}, new people get a polite “full” reply (chats you allowed by name still "
             "get in). To allow more, raise MAX_USERS in .env and restart.")
 
-WELCOME_ALLOWED = ("✅ <b>You're in!</b> You can use this bot now. It sends <b>RRB exam notices</b> "
+WELCOME_ALLOWED = ("<b>You're in!</b> You can use this bot now. It sends <b>RRB and UPSC exam notices</b> "
                    "(results, admit cards, answer keys, ...) as soon as they appear.\n\n"
                    "Choose what you want:\n"
-                   "/follow 06/2024 — one exam (CEN number)\n"
-                   "/region Mumbai — one region\n"
-                   "/all — everything\n\n"
+                   "/all - every RRB notice\n"
+                   "/exam upsc - every UPSC notice (/exam defence: only CDS and NDA)\n"
+                   "/follow 06/2024 - one RRB exam (CEN number)\n"
+                   "/follow cds - one UPSC exam by name\n"
+                   "/region Mumbai - one RRB region\n\n"
                    "/help shows all commands.\n\n" + UNOFFICIAL)
 
 
@@ -137,8 +141,16 @@ class CommandHandler:
         self.version = version or code_version()
         self.started_at = started_at or utc_now()
         self.labels = {s.name: s.label or s.name for s in sources}
-        self._regions: dict[str, str] = {}      # lower-case label or name -> source name
+        # Exam boards with at least one source, in config order, and the groups made of them.
+        self.board_keys: list[str] = []
         for s in sources:
+            if s.board not in self.board_keys:
+                self.board_keys.append(s.board)
+        self.group_keys = [g for g, (_, _, members) in GROUPS.items()
+                           if any(b in self.board_keys for b, _ in members)]
+        self.region_sources = [s for s in sources if has_regions(s.board)]
+        self._regions: dict[str, str] = {}      # lower-case label or name -> source name (RRB regions)
+        for s in self.region_sources:
             self._regions[(s.label or s.name).lower()] = s.name
             self._regions[s.name.lower()] = s.name
             self._regions[re.sub(r"^rrb\s+", "", s.name.lower())] = s.name
@@ -212,37 +224,79 @@ class CommandHandler:
         return ("\n\n<i>You're the owner, so you get every notice and the health messages anyway.</i>"
                 if chat_id == self.access.owner else "")
 
+    def _boards_text(self, boards: list[str]) -> str:
+        names = [board_label(b) for b in boards]
+        if not names:
+            return "no exam board"
+        return names[0] if len(names) == 1 else ", ".join(names[:-1]) + " and " + names[-1]
+
     def summary(self, chat_id: int, f: Filters | None = None) -> str:
         f = f or self._filters(chat_id)
-        if f.all:
-            body = f"You get <b>every notice</b> from all {len(self.sources)} regions."
-        elif not f.active:
+        if not f.active:
             body = ("You haven't chosen anything yet, so you won't get alerts.\n"
-                    "Use /follow, /region, /category or /all.")
+                    "Use /all, /exam, /follow, /region or /category.")
+        elif f.all:
+            body = (f"You get <b>every notice</b> from {html.escape(self._boards_text(f.boards))}." if f.boards
+                    else "You chose /all but no exam board, so you won't get alerts. Add one with /exam.")
         else:
-            lines = []
+            lines = [f"• Boards: {html.escape(self._boards_text(f.boards))}"]
+            follows = []
             if f.cens:
-                lines.append(f"• CEN: {', '.join(f.cens)} ({len(f.cens)}/{MAX_FOLLOWS})")
+                follows.append(("CEN", ", ".join(f.cens)))
+            if f.exams:
+                follows.append(("Exams", ", ".join(exam_label(e) for e in f.exams)))
+            for i, (name, items) in enumerate(follows):
+                count = f" ({f.follows}/{MAX_FOLLOWS})" if i == len(follows) - 1 else ""
+                lines.append(f"• {name}: {html.escape(items)}{count}")
             if f.regions:
-                lines.append("• Region: " + ", ".join(self.labels.get(r, r) for r in f.regions))
+                lines.append("• Region: " + ", ".join(self.labels.get(r, r) for r in f.regions)
+                             + (" (RRB only)" if any(b != "rrb" for b in f.boards) or f.exams else ""))
             if f.categories:
                 lines.append("• Stage: " + ", ".join(CATEGORY_LABELS[c] for c in f.categories))
             body = "Your alerts:\n" + "\n".join(lines)
-            if len(lines) > 1:
-                body += "\nYou get a notice when it matches <b>all</b> of these."
+            if len(lines) > 2:
+                body += "\nYou get a notice when it matches <b>all</b> of these that apply to its board."
         return body + self._owner_note(chat_id)
 
-    def _parse_cens(self, args: str) -> tuple[list[str], str]:
-        """CENs in `args`, and whatever was left that isn't one."""
+    def _follow_examples(self) -> str:
+        parts = []
+        if "rrb" in self.board_keys:
+            parts.append("an RRB exam by its CEN: /follow 06/2024 (RPF: /follow RPF 01/2024)")
+        if any(b != "rrb" for b in self.board_keys):
+            parts.append("a UPSC exam by name: /follow cds, /follow cse 2027 "
+                         "(cse, cds, nda, capf, ifos, ese, cms, ies/iss, geo)")
+        return "Follow " + ", or ".join(parts) + "."
+
+    def _parse_follows(self, args: str) -> tuple[list[str], list[str], str]:
+        """CENs and named exams in `args`, and whatever was left that is neither."""
         cens = []
-        for m in _CEN_TOKEN.finditer(args):
-            cen = parse_cen(m.group(0))
-            if cen and cen not in cens:
-                cens.append(cen)
-        leftover = _CEN_TOKEN.sub(" ", args).strip(" ,;\n\t")
-        if leftover or not cens:
-            return [], leftover or args
-        return cens, ""
+        if "rrb" in self.board_keys:
+            for m in _CEN_TOKEN.finditer(args):
+                cen = parse_cen(m.group(0))
+                if cen and cen not in cens:
+                    cens.append(cen)
+            rest = _CEN_TOKEN.sub(" ", args)
+        else:
+            rest = args
+        exams, leftover = parse_exams(rest, set(self.board_keys))
+        return cens, exams, leftover
+
+    def _parse_boards(self, args: str) -> tuple[list[str], str | None]:
+        """Boards/groups named in `args` (in the order typed), or the first unknown word."""
+        found = []
+        offered = self.board_keys + self.group_keys
+        for word in [w for w in re.split(r"[,;\s]+", args.strip()) if w]:
+            key = parse_board(word)
+            if key is None or key not in offered:
+                return [], word
+            if key not in found:
+                found.append(key)
+        return found, None
+
+    def _boards_list(self) -> str:
+        lines = [f"<b>{k}</b>: {html.escape(BOARDS[k].about)}" for k in self.board_keys if k in BOARDS]
+        lines += [f"<b>{g}</b>: {html.escape(GROUPS[g][1])}" for g in self.group_keys]
+        return "\n".join(lines)
 
     def _parse_regions(self, args: str) -> tuple[list[str], list[str]]:
         """Source names for the region names in `args`, and the names that matched nothing."""
@@ -261,7 +315,7 @@ class CommandHandler:
         return found, unknown
 
     def _region_hint(self, name: str) -> str:
-        labels = sorted({(s.label or s.name) for s in self.sources})
+        labels = sorted({(s.label or s.name) for s in self.region_sources})
         lower = {l.lower(): l for l in labels}
         close = difflib.get_close_matches(name.lower(), list(lower), n=3, cutoff=0.6)
         close += [k for k in lower if len(name) >= 3 and k.startswith(name.lower()) and k not in close]
@@ -275,59 +329,130 @@ class CommandHandler:
         user = self.store.get_user(chat_id)
         if user is None:
             self._save(chat_id, Filters())
-            hello = "👋 Hi! I send <b>RRB exam notices</b> (results, admit cards, answer keys, ...) " \
-                    "as soon as they appear on the RRB regional websites."
+            hello = ("Hi! I send <b>exam notices</b> from "
+                     f"<b>{html.escape(self._boards_text(self.board_keys))}</b> "
+                     "(results, admit cards, answer keys, ...) as soon as they appear on their official "
+                     "websites.")
         else:
-            hello = "👋 Welcome back!"
+            hello = "Welcome back!"
+        upsc = "upsc" in self.board_keys
         return (f"{hello}\n\nChoose what you want:\n"
-                "/follow 06/2024 — one exam (CEN number)\n"
-                "/region Mumbai — one region\n"
-                "/category post — a stage: pre, exam or post\n"
-                "/all — everything\n\n"
+                "/all - every RRB notice\n"
+                + ("/exam upsc - every UPSC notice (/exam defence: only CDS and NDA)\n" if upsc else "")
+                + "/follow 06/2024 - one RRB exam (CEN number)\n"
+                + ("/follow cds 2027 - one UPSC exam by name\n" if upsc else "")
+                + "/region Mumbai - one RRB region\n"
+                "/category post - a stage: pre, exam or post\n\n"
                 "/list shows your choices, /help all commands, /stop deletes your data.\n\n"
                 + self.summary(chat_id) + "\n\n" + UNOFFICIAL)
 
     def cmd_help(self, chat_id: int, args: str) -> str:
+        upsc = "upsc" in self.board_keys
         return ("<b>Commands</b>\n"
-                "/follow 06/2024 — get notices for a CEN (up to 20; several at once: /follow 06/2024 07/2024). "
+                + ("/exam upsc - choose exam boards: rrb, upsc, defence (only CDS and NDA from UPSC). "
+                   "Several: /exam rrb upsc. /exam alone lists them\n"
+                   "/unexam rrb - remove a board\n" if upsc else "")
+                + "/follow 06/2024 - an RRB exam by its CEN (several: /follow 06/2024 07/2024). "
                 "RPF notices: /follow RPF 01/2024\n"
-                "/unfollow 06/2024 — stop following it (/unfollow all: every CEN)\n"
-                "/region Mumbai — only notices from that region (several: /region Mumbai, Patna)\n"
-                "/unregion Mumbai — remove a region (/unregion all)\n"
-                "/category pre|exam|post — only that stage: pre = notifications and applications, "
-                "exam = admit cards and city intimation, post = answer keys and results "
+                + ("/follow cds 2027 - a UPSC exam by name: cse, cds, nda, capf, ifos, ese, cms, ies/iss, geo "
+                   "(the year is optional)\n" if upsc else "")
+                + f"/unfollow 06/2024 - stop following it (/unfollow all: every one). Up to {MAX_FOLLOWS} follows\n"
+                "/region Mumbai - only RRB notices from that region (several: /region Mumbai, Patna)\n"
+                "/unregion Mumbai - remove a region (/unregion all)\n"
+                "/category pre|exam|post - only that stage: pre = notifications and applications, "
+                "exam = admit cards, city intimation and interviews, post = answer keys and results "
                 "(/category all: every stage)\n"
-                "/all — every notice (clears the filters above)\n"
-                "/list — what you get now\n"
-                "/stop — delete everything stored about you and stop all messages\n"
-                "/privacy — what is stored about you and for how long\n"
-                "/terms — the rules and limits of this free service\n\n"
-                "A notice reaches you when it matches <b>all</b> the filters you set: "
-                "/follow 06/2024 + /region Mumbai = only 06/2024 notices from Mumbai.\n\n"
-                + UNOFFICIAL
+                "/all - every notice from your boards (clears the filters above)\n"
+                "/list - what you get now\n"
+                "/stop - delete everything stored about you and stop all messages\n"
+                "/privacy - what is stored about you and for how long\n"
+                "/terms - the rules and limits of this free service\n\n"
+                "A notice reaches you when it matches <b>all</b> the filters you set that apply to its board: "
+                "/follow 06/2024 + /region Mumbai = only 06/2024 notices from Mumbai."
+                + (" An exam you follow by name reaches you even if its board isn't one of yours." if upsc else "")
+                + "\n\n" + UNOFFICIAL
                 + ("\n\n<b>Owner only</b>\n"
-                   "/allow 123456789 — let that chat use the bot (and send it a welcome)\n"
-                   "/deny 123456789 — delete that chat's data and stop all messages to it\n"
-                   "/users — how many people use the bot (/users ids: with chat IDs)\n"
-                   "/status — uptime, version, checks, last alert, backup, disk"
+                   "/allow 123456789 - let that chat use the bot (and send it a welcome)\n"
+                   "/deny 123456789 - delete that chat's data and stop all messages to it\n"
+                   "/users - how many people use the bot (/users ids: with chat IDs)\n"
+                   "/status - uptime, version, checks, last alert, backup, disk"
                    if chat_id == self.access.owner else ""))
+
+    def cmd_exam(self, chat_id: int, args: str) -> str:
+        f = self._filters(chat_id)
+        if not args:
+            return ("<b>Exam boards</b>\n" + self._boards_list() + "\n\n"
+                    f"Yours: {html.escape(self._boards_text(f.boards))}\n"
+                    "Add: /exam upsc. Several: /exam rrb upsc. Remove: /unexam rrb.")
+        if args.strip().lower() == "all":
+            keys = list(self.board_keys)
+        else:
+            keys, bad = self._parse_boards(args)
+            if bad is not None:
+                return (f"I don't know the exam board “{_quote(bad)}”. The boards are:\n" + self._boards_list())
+        if not f.active:
+            # They got nothing yet: these boards are exactly what they want, all of it.
+            f = replace(f, all=True, boards=keys)
+            self._save(chat_id, f)
+            return (f"You'll get every notice from {html.escape(self._boards_text(keys))}. "
+                    "Narrow it down with /follow or /category, or add more with /exam."
+                    + self._owner_note(chat_id))
+        new = [k for k in keys if k not in f.boards]
+        f = replace(f, boards=f.boards + new)
+        self._save(chat_id, f)
+        names = html.escape(self._boards_text(new or keys))
+        head = f"Added {names}." if new else f"You already have {names}."
+        return head + "\n\n" + self.summary(chat_id, f)
+
+    def cmd_unexam(self, chat_id: int, args: str) -> str:
+        f = self._filters(chat_id)
+        if not args:
+            return "Which board? For example: /unexam rrb (or /unexam all)"
+        if args.strip().lower() == "all":
+            gone = list(f.boards)
+        else:
+            keys, bad = self._parse_boards(args)
+            if bad is not None:
+                return (f"I don't know the exam board “{_quote(bad)}”. The boards are:\n" + self._boards_list())
+            gone = [k for k in keys if k in f.boards]
+            if not gone:
+                return (f"{html.escape(self._boards_text(keys))} wasn't one of your boards.\n\n"
+                        + self.summary(chat_id, f))
+        f = replace(f, boards=[b for b in f.boards if b not in gone])
+        self._save(chat_id, f)
+        head = f"Removed {html.escape(self._boards_text(gone))}." if gone else "You had no boards set."
+        if not f.boards:
+            head += (" You have no exam board now, so you only get the exams you follow by name."
+                     if f.exams else " You have no exam board now, so you won't get alerts. Add one with /exam.")
+        return head + "\n\n" + self.summary(chat_id, f)
 
     def cmd_follow(self, chat_id: int, args: str) -> str:
         if not args:
-            return "Which CEN? For example: /follow 06/2024"
-        cens, bad = self._parse_cens(args)
-        if not cens:
-            return (f"I couldn't read “{_quote(bad)}” as a CEN number. "
-                    "Write it like /follow 06/2024 (or /follow RPF 01/2024).")
+            return "Which exam? " + self._follow_examples()
+        cens, exams, bad = self._parse_follows(args)
+        if bad or not (cens or exams):
+            word = bad or args
+            board = parse_board(word)
+            if board in self.board_keys + self.group_keys:
+                return (f"To get every {html.escape(board_label(board))} notice, use /exam {board}. "
+                        + self._follow_examples())
+            return f"I couldn't read “{_quote(word)}” as an exam. " + self._follow_examples()
         f = self._filters(chat_id)
-        new = [c for c in cens if c not in f.cens]
-        if len(f.cens) + len(new) > MAX_FOLLOWS:
-            return (f"You can follow up to {MAX_FOLLOWS} CENs. You follow {len(f.cens)} now, "
+        new_cens = [c for c in cens if c not in f.cens]
+        new_exams = [e for e in exams if e not in f.exams]
+        if f.follows + len(new_cens) + len(new_exams) > MAX_FOLLOWS:
+            return (f"You can follow up to {MAX_FOLLOWS} exams. You follow {f.follows} now, "
                     "so /unfollow some first.")
         was_all = f.all
-        f = replace(f, all=False, cens=f.cens + new)
+        f = replace(f, all=False, cens=f.cens + new_cens, exams=f.exams + new_exams)
         self._save(chat_id, f)
-        head = (f"✅ Following {', '.join(new)}." if new else f"You already follow {', '.join(cens)}.")
+        named = html.escape(", ".join(new_cens + [exam_label(e) for e in new_exams]))
+        asked = html.escape(", ".join(cens + [exam_label(e) for e in exams]))
+        head = f"Following {named}." if (new_cens or new_exams) else f"You already follow {asked}."
+        outside = sorted({board_label(exam_board(e)) for e in new_exams if exam_board(e) not in f.boards})
+        if outside:
+            head += (f" You'll get it even though {html.escape(', '.join(outside))} isn't one of your boards "
+                     f"(/exam {exam_board(new_exams[0])} would add all of it).")
         if was_all:
             head += " You no longer get everything, only notices matching your filters."
         return head + "\n\n" + self.summary(chat_id, f)
@@ -335,19 +460,25 @@ class CommandHandler:
     def cmd_unfollow(self, chat_id: int, args: str) -> str:
         f = self._filters(chat_id)
         if args.lower() == "all":
-            gone = f.cens
+            gone_cens, gone_exams = f.cens, f.exams
         else:
             if not args:
-                return "Which CEN? For example: /unfollow 06/2024 (or /unfollow all)"
-            cens, bad = self._parse_cens(args)
-            if not cens:
-                return f"I couldn't read “{_quote(bad)}” as a CEN number. Write it like /unfollow 06/2024."
-            gone = [c for c in cens if c in f.cens]
-            if not gone:
-                return f"You weren't following {', '.join(cens)}.\n\n" + self.summary(chat_id, f)
-        f = replace(f, cens=[c for c in f.cens if c not in gone])
+                return "Which exam? For example: /unfollow 06/2024 or /unfollow cds (or /unfollow all)"
+            cens, exams, bad = self._parse_follows(args)
+            if bad or not (cens or exams):
+                return f"I couldn't read “{_quote(bad or args)}” as an exam. " + self._follow_examples()
+            gone_cens = [c for c in cens if c in f.cens]
+            # '/unfollow cds' also stops 'cds 2027'; '/unfollow cds 2027' only that year.
+            gone_exams = [e for e in f.exams if any(e == x or e.startswith(x + ":") for x in exams)]
+            if not (gone_cens or gone_exams):
+                asked = html.escape(", ".join(cens + [exam_label(e) for e in exams]))
+                return f"You weren't following {asked}.\n\n" + self.summary(chat_id, f)
+        f = replace(f, cens=[c for c in f.cens if c not in gone_cens],
+                    exams=[e for e in f.exams if e not in gone_exams])
         self._save(chat_id, f)
-        head = f"✅ Stopped following {', '.join(gone)}." if gone else "You weren't following any CEN."
+        gone = gone_cens + [exam_label(e) for e in gone_exams]
+        head = (f"Stopped following {html.escape(', '.join(gone))}." if gone
+                else "You weren't following any exam.")
         return head + "\n\n" + self.summary(chat_id, f)
 
     def cmd_region(self, chat_id: int, args: str) -> str:
@@ -362,9 +493,13 @@ class CommandHandler:
         f = replace(f, all=False, regions=f.regions + new)
         self._save(chat_id, f)
         names = ", ".join(self.labels[r] for r in (new or regions))
-        head = f"✅ Added {names}." if new else f"You already have {names}."
+        head = f"Added {names}." if new else f"You already have {names}."
         if was_all:
             head += " You no longer get everything, only notices matching your filters."
+        if "rrb" not in f.boards:
+            head += " Regions only apply to RRB notices, and RRB isn't one of your boards: /exam rrb adds it."
+        elif len(f.boards) > 1 or f.exams:
+            head += " Regions only apply to RRB notices."
         return head + "\n\n" + self.summary(chat_id, f)
 
     def cmd_unregion(self, chat_id: int, args: str) -> str:
@@ -383,7 +518,7 @@ class CommandHandler:
                         + self.summary(chat_id, f))
         f = replace(f, regions=[r for r in f.regions if r not in gone])
         self._save(chat_id, f)
-        head = (f"✅ Removed {', '.join(self.labels[r] for r in gone)}." if gone
+        head = (f"Removed {', '.join(self.labels[r] for r in gone)}." if gone
                 else "You had no regions set.")
         return head + "\n\n" + self.summary(chat_id, f)
 
@@ -395,7 +530,7 @@ class CommandHandler:
         if words in (["all"], ["any"]):
             f = replace(f, categories=[])
             self._save(chat_id, f)
-            return "✅ Every stage again.\n\n" + self.summary(chat_id, f)
+            return "Every stage again.\n\n" + self.summary(chat_id, f)
         keys = []
         for w in words:
             key = parse_category(w)
@@ -407,15 +542,18 @@ class CommandHandler:
         was_all = f.all
         f = replace(f, all=False, categories=[k for k in CATEGORY_LABELS if k in keys])
         self._save(chat_id, f)
-        head = "✅ Stage set to " + ", ".join(CATEGORY_LABELS[k] for k in f.categories) + "."
+        head = "Stage set to " + ", ".join(CATEGORY_LABELS[k] for k in f.categories) + "."
         if was_all:
             head += " You no longer get everything, only notices matching your filters."
         return head + "\n\n" + self.summary(chat_id, f)
 
     def cmd_all(self, chat_id: int, args: str) -> str:
-        f = Filters(all=True)
+        boards = self._filters(chat_id).boards or list(self.board_keys)
+        f = Filters(all=True, boards=boards)
         self._save(chat_id, f)
-        return ("✅ You'll get every notice. Use /follow, /region or /category to narrow it down."
+        return (f"You'll get every notice from {html.escape(self._boards_text(boards))}. "
+                "Use /follow, /region or /category to narrow it down"
+                + (", or /exam to add a board." if len(boards) < len(self.board_keys) else ".")
                 + self._owner_note(chat_id))
 
     def cmd_list(self, chat_id: int, args: str) -> str:
@@ -433,7 +571,7 @@ class CommandHandler:
             return ("You're the owner, so you'll still get every notice and the health messages "
                     "(that is set on the server). Your saved filters were cleared.")
         self.store.delete_user(chat_id)
-        return ("✅ Done. I deleted everything I had stored about you (your chat ID and your filters), "
+        return ("Done. I deleted everything I had stored about you (your chat ID and your filters), "
                 "and you won't get any more messages.\nSend /start if you ever want to come back.")
 
 
@@ -456,7 +594,7 @@ class CommandHandler:
         self.store.allow_chat(target)
         self.access.grant(target)
         log.info("Owner allowed chat %s", target)
-        head = f"✅ Chat {target} can use the bot now."
+        head = f"Chat {target} can use the bot now."
         if self.send is None:
             return head + " They can send /start to begin."
         result = self.send(target, WELCOME_ALLOWED)
@@ -481,7 +619,7 @@ class CommandHandler:
         log.info("Owner denied chat %s", target)
         if not could_use and not had_data:
             return f"Chat {target} wasn't allowed and nothing was stored about it. It still can't use the bot."
-        reply = (f"✅ Chat {target} is denied. I deleted everything stored about it "
+        reply = (f"Chat {target} is denied. I deleted everything stored about it "
                  "and it gets no more messages.")
         if in_env:
             reply += " It's also in ALLOWED_CHAT_IDS in .env: /deny wins, but you can remove it there too."
@@ -500,7 +638,7 @@ class CommandHandler:
             allowed_line = "Allowed: everyone (public mode)"
         else:
             allowed_line = f"Allowed: {len(allowed)} ({len(from_env)} in .env, {len(allowed - from_env)} with /allow)"
-        lines = ["👥 <b>Users</b> (not counting you)",
+        lines = ["<b>Users</b> (not counting you)",
                  f"Total: {len(users)} (have used the bot)",
                  allowed_line,
                  f"With active filters: {len(active)}",
@@ -530,7 +668,7 @@ class CommandHandler:
         today = now.astimezone(IST).replace(hour=0, minute=0, second=0, microsecond=0)
         checks, failed = self.store.checks_between(today)
         last = self.store.last_alert_at()
-        lines = ["📊 <b>Status</b>",
+        lines = ["<b>Status</b>",
                  running,
                  f"Code: {html.escape(self.version)}",
                  f"Today (IST): {checks:,} checks, {failed} failed",
