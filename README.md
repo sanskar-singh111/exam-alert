@@ -395,6 +395,10 @@ Mac or Windows), or the same notice is alerted twice.
   `deploy/exam-alert.cron`): `data/backups/notices-YYYY-MM-DD.db.gz` (named by the
   IST date it was made, e.g. the 03:00 IST backup on 30 Nov is `notices-2026-11-30`), last 7 kept,
   each checked with `PRAGMA integrity_check`. Result lines go to `logs/backup.log`.
+  A one-off backup made by hand before a deploy goes in the same folder with a
+  name starting `pre-` (e.g. `pre-v7-notices-2026-12-19T194059IST.db.gz`); the
+  daily run deletes those once they are more than 7 days old, so no backup is kept
+  longer than PRIVACY.md says.
 - Security updates install automatically every day. If one needs a reboot
   (e.g. a new kernel), the server reboots at 03:30 IST and the service starts again.
 - 1 GiB swap file, journal capped at 200 MB and one month (so logs with chat IDs
