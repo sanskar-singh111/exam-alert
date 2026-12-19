@@ -16,6 +16,9 @@ now() { date -u +%Y-%m-%dT%H:%M:%SZ; }
 
 [ -f "$DB" ] || { echo "$(now) backup FAILED: $DB not found" >&2; exit 1; }
 mkdir -p "$DEST"
+# Work from a folder this user can read: run by hand via sudo, the starting folder may not
+# be (find then fails).
+cd "$DEST"
 
 # One-off pre-deploy backups: delete those older than 7 days. Done before the daily
 # backup, so it happens even on a day that backup fails.
