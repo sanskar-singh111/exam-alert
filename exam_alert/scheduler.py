@@ -84,21 +84,23 @@ def heartbeat_text(store: NoticeStore, sources: list[SourceConfig], now: datetim
     failing = [s.label or s.name for s in sources if s.name in set(store.failing_sources())]
     local = now.astimezone(IST)
     late = local.hour > HEARTBEAT_HOUR_IST or (local.hour == HEARTBEAT_HOUR_IST and local.minute >= 5)
-    lines = [
-        f"<b>Daily check-in</b>, {local:%d %b %Y}"
-        + (f" (sent late at {int(local.strftime('%I'))}:{local:%M %p}; the app wasn't running at 9:00)"
-           if late else ""),
-        f"Last 24 h: {st['checks']:,} checks ({st['checks_failed']:,} failed), "
-        f"{st['notices_found']} new notice(s) found, {st['notices_alerted']} alerted.",
+    head = f"<b>Daily check-in</b>\n{local.day} {local:%b %Y}"
+    if late:
+        head += f"\nSent late at {int(local.strftime('%I'))}:{local:%M %p} (the app wasn't running at 9:00)"
+    sections = [
+        head,
+        "<b>Last 24 hours</b>\n"
+        f"Checks: {st['checks']:,} ({st['checks_failed']:,} failed)\n"
+        f"Notices: {st['notices_found']} found, {st['notices_alerted']} alerted",
+        "<b>Sources</b>\n" + (f"Failing now: {', '.join(failing)}" if failing
+                              else f"All {len(sources)} working"),
     ]
-    if failing:
-        lines.append("Currently failing: " + ", ".join(failing))
-    else:
-        lines.append(f"All {len(sources)} sources are working.")
     if st["users"]:
-        lines.append(f"Users: {st['users']}" + (f" ({st['users_blocked']} blocked the bot)" if st["users_blocked"] else "")
-                     + f", {st['user_messages']} alert message(s) to them in the last 24 h.")
-    return "\n".join(lines)
+        sections.append(
+            f"<b>Users</b>\nTotal: {st['users']}"
+            + (f" ({st['users_blocked']} blocked the bot)" if st["users_blocked"] else "")
+            + f"\nAlert messages to them: {st['user_messages']}")
+    return "\n\n".join(sections)
 
 
 class Runner:

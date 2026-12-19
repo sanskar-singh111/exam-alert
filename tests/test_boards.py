@@ -98,8 +98,8 @@ def test_upsc_first_check_is_a_silent_baseline_then_new_items_alert(tmp_path):
         dispatch(s, notifier, SOURCES, Access(owner=OWNER))
         (text,) = notifier.sent
         assert "Combined Defence Services Examination (II), 2026" in text
-        assert "Board: UPSC" in text and "Appeared on" not in text
-        assert "https://www.upsc.gov.in/latest-updates/exam-documents/29001" in text
+        assert text.startswith("<b>UPSC  |  Result</b>\n\n") and "Region" not in text
+        assert notifier.buttons[0].url == "https://www.upsc.gov.in/latest-updates/exam-documents/29001"
 
 
 def test_sources_yaml_has_upsc_and_unknown_boards_are_rejected(tmp_path):
@@ -206,7 +206,7 @@ def test_upgrade_writes_rrb_into_every_existing_users_filters(tmp_path):
     db = tmp_path / "vm.db"
     make_v5_db(db)
     with NoticeStore(db, owner_chat_id=OWNER) as s:
-        assert s.conn.execute("PRAGMA user_version").fetchone()[0] == SCHEMA_VERSION == 6
+        assert s.conn.execute("PRAGMA user_version").fetchone()[0] == SCHEMA_VERSION == 7
         for chat, before in OLD_USERS.items():
             stored = json.loads(s.conn.execute("SELECT filters FROM users WHERE chat_id = ?", (chat,)).fetchone()[0])
             assert stored == {**before, "boards": ["rrb"]}
@@ -232,7 +232,7 @@ def test_existing_users_with_all_category_post_and_follow_get_zero_upsc_notices(
             got = handed(s, chat)
             assert [t for src, t in got if src == "UPSC"] == [], chat
             assert not any(t in text for t in upsc_titles for text in notifier.texts_for(chat)), chat
-            assert "Board: UPSC" not in "".join(notifier.texts_for(chat))
+            assert "UPSC  |" not in "".join(notifier.texts_for(chat))
         # They still get their RRB notices exactly as before.
         for chat in (ALICE, BOB, CAROL, DAVE):
             assert handed(s, chat) == [("RRB Mumbai", RRB_TITLE)], chat
@@ -259,7 +259,7 @@ def test_exam_for_someone_who_gets_nothing_yet_means_every_notice_of_that_board(
     assert filters(store, ALICE) == Filters(all=True, boards=["upsc"])
     bot.handle(BOB, "/exam defence")
     assert filters(store, BOB) == Filters(all=True, boards=["defence"])
-    assert "every notice</b> from Defence" in bot.handle(BOB, "/list")
+    assert "Every notice from Defence." in bot.handle(BOB, "/list")
 
 
 def test_exam_adds_to_what_someone_already_gets(bot, store):
@@ -269,7 +269,7 @@ def test_exam_adds_to_what_someone_already_gets(bot, store):
     assert "already have UPSC" in bot.handle(ALICE, "/exam upsc")
     assert "Removed RRB" in bot.handle(ALICE, "/unexam railways")
     assert filters(store, ALICE).boards == ["upsc"]
-    assert "won't get alerts" in bot.handle(ALICE, "/unexam all")
+    assert "so you won't get alerts" in bot.handle(ALICE, "/unexam all")
     assert "every notice from RRB and UPSC" in bot.handle(ALICE, "/all")      # no board left: /all is all
 
 
@@ -317,7 +317,55 @@ def test_rrb_alerts_look_the_same_with_upsc_configured(store):
               + upsc_notices([CDS]))
     notifier = FakeNotifier()
     dispatch(s, notifier, SOURCES, Access(owner=OWNER))
-    (text,) = notifier.sent
-    rrb_block, upsc_block = text.split("\n\n")[1:]
-    assert "Appeared on: All 21 regions" in rrb_block and "Board:" not in rrb_block
-    assert "Board: UPSC" in upsc_block and "Appeared on" not in upsc_block and "Stage: Pre-exam" in upsc_block
+    rrb, upsc = notifier.sent                      # one message each
+    assert rrb.startswith("<b>RRB  |  Result</b>") and "\nRegions: All 21 regions\n" in rrb
+    assert upsc.startswith("<b>UPSC  |  Notification</b>") and "Region" not in upsc
+
+
+# --- the stage word on the first line of an alert -----------------------------
+
+def test_every_rrb_kind_of_notice_gets_a_word_that_says_what_it_is():
+    from exam_alert.boards import stage_label
+    expected = {
+        "Exam Results": "Result", "Selection List": "Selection list",
+        "Objection Tracker": "Answer key",
+        "E-Call Letters": "Admit card",
+        "Notification": "Notification", "Indicative Notice": "Indicative notice",
+        "Application (Special Notice)": "Application", "Special Notice on Examination": "Special notice",
+        "City Intimation (Exam)": "Exam city", "Exam Schedule": "Exam schedule", "Mock Test Link": "Mock test",
+        "Document Verification": "Document verification", "Medical Examination": "Medical exam",
+        "Something New": "Notice",
+    }
+    for kind, label in expected.items():
+        assert stage_label(f"(06/2024) {kind} (19-12-2026)") == label, kind
+        assert stage_label(f"(RPF 01/2024) {kind} (19-12-2026)") == label, kind
+
+
+def test_upsc_stage_word_comes_from_the_words_before_the_colon():
+    from exam_alert.boards import stage_label
+    assert stage_label("Final Result: Engineering Services (Main) Examination, 2026") == "Result"
+    assert stage_label("Written Results: 07 posts of Scientist-B in Ministry of Earth Sciences") == "Result"
+    assert stage_label("Marks of Recommended Candidates: Indian Economic Service, 2026") == "Marks"
+    assert stage_label("Reserve List: Engineering Services (Main) Examination, 2025") == "Reserve list"
+    assert stage_label("Provisional Answer Key: Combined Section Officers LDCE - 2026") == "Answer key"
+    assert stage_label("e-Admit Card: Combined Section Officers LDCE - 2026") == "Admit card"
+    assert stage_label("e - Summon: Civil Services (Main) Examination, 2026") == "Admit card"
+    assert stage_label("Interview Schedule: Civil Services (Main) Examination, 2026") == "Interview schedule"
+    assert stage_label("Examination Time Table: Engineering Services (Preliminary) Examination, 2027") \
+        == "Exam schedule"
+    assert stage_label(CDS) == "Notification"
+    assert stage_label("Advertisement No. - 15 - 2026") == "Notification"
+    assert stage_label("Rectt Test : 80 Posts of Assistant Provident Fund Commissioner") == "Recruitment test"
+    # 'Trade Marks' after the colon is not marks; a kind nothing matches is a plain 'Notice'.
+    assert stage_label("Addendum: 100 Posts of Examiner of Trade Marks & Geographical Indications") == "Addendum"
+    assert stage_label("Notices: 22 Posts of Assistant Drugs Controller") == "Notice"
+    assert stage_label("Common mistakes done while filling OMR Sheet") == "Notice"
+
+
+def test_the_stage_word_does_not_change_who_gets_a_notice():
+    from exam_alert.subscriptions import category_key
+    # /category still follows the RRB tab: a Selection List under Post-exam stays 'post'.
+    assert category_key("Post-exam (answer keys, results)") == "post"
+    f = Filters(all=False, boards=["rrb"], categories=["post"])
+    assert f.matches("(06/2024) Selection List (19-12-2026)", "RRB Mumbai", POST, "rrb")
+    assert not f.matches("(06/2024) Selection List (19-12-2026)", "RRB Mumbai", "Exam (admit cards)", "rrb")

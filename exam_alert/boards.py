@@ -195,3 +195,58 @@ def upsc_category(title: str) -> str | None:
         if any(w in text for w in words):
             return UPSC_CATEGORIES[stage]
     return None
+
+
+# --- what kind of notice it is, in plain words, for the first line of an alert ---
+# Only for display. Who gets a notice with /category (pre, exam, post) is decided
+# by the RRB tab or upsc_category above, never by these words.
+
+STAGE_UNKNOWN = "Notice"
+# Checked in this order on the kind of notice (see notice_kind); the first match wins.
+_STAGE_LABELS = (
+    ("Answer key", ("answer key", "objection")),
+    ("Selection list", ("selection list",)),
+    ("Merit list", ("merit list",)),
+    ("Reserve list", ("reserve list",)),
+    ("Cut-off", ("cut-off", "cut off", "cutoff")),
+    ("Result", ("result",)),
+    ("Marks", ("marks", "score card", "scorecard")),
+    ("Admit card", ("admit card", "call letter", "summon")),
+    ("Exam city", ("city intimation", "exam city")),
+    ("Mock test", ("mock test",)),
+    ("Document verification", ("document verification",)),
+    ("Medical exam", ("medical exam",)),
+    ("Interview schedule", ("interview",)),
+    ("Exam schedule", ("schedule", "time table", "timetable", "date sheet")),
+    ("Application", ("application",)),
+    ("Special notice", ("special notice",)),
+    ("Indicative notice", ("indicative notice",)),
+    ("Notification", ("notification", "advertisement")),
+    ("Addendum", ("addendum",)),
+    ("Corrigendum", ("corrigendum",)),
+    ("Recruitment test", ("rectt test", "recruitment test")),
+)
+_CEN_PREFIX = re.compile(r"^\s*\((?:rpf\s*)?\d{1,2}\s*/\s*\d{4}\)\s*", re.IGNORECASE)
+_DATE_SUFFIX = re.compile(r"\s*\(\d{1,2}-\d{1,2}-\d{4}\)\s*$")
+
+
+def notice_kind(title: str) -> str:
+    """The part of a title that says what kind of notice it is.
+
+    RRB: '(06/2024) Selection List (19-12-2026)' -> 'Selection List'.
+    UPSC: 'Final Result: Engineering Services ...' -> 'Final Result' (the words before the colon,
+    so 'Addendum: ... Trade Marks ...' is not read as marks).
+    """
+    text = _DATE_SUFFIX.sub("", _CEN_PREFIX.sub("", title or ""))
+    if ":" in text:
+        text = text.split(":", 1)[0]
+    return re.sub(r"\s+", " ", text).strip()
+
+
+def stage_label(title: str) -> str:
+    """What the notice is, e.g. 'Result', 'Document verification', 'Exam city'; 'Notice' if unknown."""
+    kind = notice_kind(title).lower()
+    for label, words in _STAGE_LABELS:
+        if any(w in kind for w in words):
+            return label
+    return STAGE_UNKNOWN

@@ -141,39 +141,64 @@ python -m exam_alert --console         :: print alerts here instead of sending t
 
 ## 4. How alerts work
 
-- **One notice = one alert.** National notices appear on all 21 regional pages,
+- **One notice = one message.** National notices appear on all 21 regional pages,
   each with its own link. Notices with the same title (ignoring case and
-  spacing) are combined into one message line listing where they appeared:
-  `Appeared on: Chandigarh, Mumbai, Patna +18 more` (or `All 21 regions`).
-  The database still keeps one row per region.
-- **Each alert shows:** title, category (the tab it was under: Pre-exam / Exam /
-  Post-exam), a direct link, the regions, and when it was found (IST). A UPSC alert
-  shows `Board: UPSC` instead of regions, and its category is read from the title.
+  spacing) are one alert listing where they appeared
+  (`Regions: Mumbai, Patna, Ajmer +18 more`, or `All 21 regions`). The database
+  still keeps one row per region.
+- **What an alert looks like.** Short lines, to be read at a glance on a phone:
+
+  ```
+  RRB  |  Selection list                      (bold)
+
+  (06/2024) Selection List (19-12-2026)
+
+  Regions: Mumbai, Patna, Prayagraj +15 more
+  Found: 19 Dec, 5:24 PM
+  Update: previous entry 15 Nov               (only for an update, see below)
+  Late region: first alerted 18 Dec, 9:40 AM  (only for a late region)
+  [Open notice]                               (a button that opens the link)
+  ```
+
+  The first line is the board and what the notice is, read from the start of
+  the title: Result, Answer key, Admit card, Notification, Selection list,
+  Document verification, Exam city, Exam schedule, Medical exam, and so on
+  (`Notice` when it can't be told). This word is only for display; `/category`
+  still uses the RRB tab or the UPSC stage. The title is shown as the site
+  writes it, RRB's date included. Times are IST; the year is left out when it is
+  the current one. A UPSC alert has no regions line. The link is never in the text:
+  it is the "Open notice" button, sent again with every edit so it stays.
+- **Region order.** Each person sees their own `/region` regions first, then the
+  region the notice was found on (the page the button opens), then the rest
+  A to Z. Three names are shown, then `+N more`.
 - **Timing.** The 21 regions are on one server, so they are checked one at a
   time, about every 43 seconds, each region once every 15 minutes (never a burst
   of requests, and at least 2 seconds between requests to the same server).
 - **Fast alerts.** A new notice is sent as soon as it is found on **any** region,
   within seconds of that region's check. It doesn't wait for the other regions.
 - **Region list updates.** When the same notice then shows up on more regions,
-  the message you already got is **edited** to update "Appeared on" (no new
+  the message you already got is **edited** to update its regions (no new
   message). At most one edit per message every 2 minutes, and no edits after
   3 hours. If an edit fails (message deleted, too old, rate limit, no
   internet), it is logged and skipped; it never causes a second alert.
 - **New region after 3 hours.** If a region shows the notice for the first
-  time after that alert's 3 hours are over, you get a short separate alert:
-  "notice on a new region", with that region's own link and when the notice was
-  first alerted. Regions after that are edited into this new message for its
+  time after that alert's 3 hours are over, you get a separate alert for it,
+  with that region's own link and the line `Late region: first alerted ...`. Regions after that are edited into this new message for its
   own 3 hours. A region that was already recorded for the notice (even with a
   different link) never alerts again, and a restart never re-sends it.
 - **Updates.** RRB often adds a new line that reuses the link of an older line
   with a newer date, e.g. `(06/2024) Document Verification (21-11-2026)` next to
   the same link dated 15-11-2026. Such alerts get the line
-  `Update: previous entry 15 Nov 2026` (the most recent older date for that
+  `Update: previous entry 15 Nov` (the most recent older date for that
   link on that region's page), so you can tell an update from a brand-new notice.
-- **Batching.** Notices found in the same check go into as few messages as
-  possible, each under Telegram's 4,096-character limit (with room left for the
-  region list to grow), at most about one message per second. Health warnings
-  and the daily check-in are sent as separate messages.
+- **No batching.** Every notice is its own message, even when several are found
+  in the same check, oldest first. Health warnings and the daily check-in are
+  sent as separate messages; several sources failing (or recovering) at once are
+  one warning listing them all.
+- **Old messages stay as they are.** Each alert message records the layout it was
+  sent in (`LAYOUT` in `exam_alert/alerts.py`). Only messages in the current
+  layout are ever edited, so changing the layout never rewrites alerts people
+  already have. Regions that appear for an older message are only recorded.
 - **Delivery safety.** A notice is marked as alerted only after Telegram confirms
   the message. If sending fails (no internet, Telegram down), it stays pending
   and is retried every minute until it goes through. Once confirmed, it is never
@@ -183,12 +208,14 @@ python -m exam_alert --console         :: print alerts here instead of sending t
   for over a minute are closed and reopened: Azure silently drops idle outgoing
   connections after about 4 minutes, which made the first send after a quiet
   spell hang for 15 seconds.
-- **Health.** If a source fails 5 checks in a row you get **one** warning, and
+- **Health.** If a source fails 5 checks in a row you get **one** warning (how
+  many failed checks, since when, the last error), and
   **one** "working again" message when it recovers, not a message every cycle.
   A page that suddenly shows no notices at all counts as a failed check too, so a
   change in the site's layout is reported instead of silently stopping alerts.
-- **Daily check-in** at 9:00 AM IST: checks run, failures, and notices found in
-  the last 24 hours, so you know it's still alive. If the app isn't running
+- **Daily check-in** at 9:00 AM IST, in short sections (Last 24 hours, Sources,
+  Users): checks run, failures, and notices found and alerted in the last 24 hours,
+  so you know it's still alive. If the app isn't running
   at 9:00, it is sent when the app is running again (up to 9:00 PM that day) and
   says it was sent late.
 
@@ -549,6 +576,19 @@ sudo -u examalert /opt/exam-alert/venv/bin/python /opt/exam-alert/scripts/set_bo
 
 Change the texts at the top of the script for your own bot first.
 
+### Preview the message layout
+
+`scripts/send_preview.py` makes sample messages with the app's own code (an RRB
+alert on many regions, a UPSC alert, an alert with an update line, the daily
+check-in and `/help`) in a throwaway database, and sends them, each marked
+`PREVIEW`, to the owner chat only. It never opens the live database. Without
+`--send` it only prints them:
+
+```bash
+sudo -u examalert /opt/exam-alert/venv/bin/python /opt/exam-alert/scripts/send_preview.py
+sudo -u examalert /opt/exam-alert/venv/bin/python /opt/exam-alert/scripts/send_preview.py --send
+```
+
 ### Stop or delete the Azure VM
 
 Pause (no alerts while paused; the static IP still costs about $3.65/month):
@@ -740,10 +780,11 @@ selector, write a custom adapter (see `exam_alert/adapters/__init__.py`).
   (23-11-2026)") within 3 hours count as one notice: the second region is added
   to the first alert's region list, not sent separately.
 - A national notice that reaches some regions more than 3 hours after the first
-  alert (e.g. while the app was stopped) gives one extra "notice on a new region"
-  message for those regions.
-- Alerts sent before the fast-alerts update can't be edited; regions that appear
-  for them within 3 hours are only recorded.
+  alert (e.g. while the app was stopped) gives one extra "Late region" alert for
+  those regions.
+- Alerts sent before the fast-alerts update, or in an older layout (before the
+  one-notice-per-message layout of Dec 2026), are never edited; regions that
+  appear for them within 3 hours are only recorded.
 - Someone who joins gets only notices found after that. A person filtering by
   region gets a notice when it first appears on one of *their* regions, even if
   other regions had it earlier.

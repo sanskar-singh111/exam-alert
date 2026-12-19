@@ -1,14 +1,14 @@
-"""Title grouping, message splitting, and alert-only-after-confirmed-send."""
+"""Title grouping, the alert layout, and alert-only-after-confirmed-send."""
 
 from datetime import timedelta
 
 import pytest
 
-from exam_alert.alerts import (Block, cycle_complete, dispatch, format_regions, group_notices,
-                               pack_messages)
+from exam_alert.alerts import (BUTTON_TEXT, LAYOUT, cycle_complete, dispatch, format_regions, group_notices,
+                               outbox_messages)
 from exam_alert.config import SourceConfig
 from exam_alert.models import Notice, utc_now
-from exam_alert.storage import NoticeStore
+from exam_alert.storage import NoticeStore, OutboxItem
 from exam_alert.subscriptions import Access
 from exam_alert.telegram import MESSAGE_LIMIT, SendResult, utf16_len
 
@@ -48,6 +48,7 @@ class FakeNotifier:
     """Records what would be sent or edited. `outcomes` / `edit_outcomes` let a test make calls fail.
 
     `sent` / `edits` hold the owner's messages; `sent_to` / `edits_to` every chat's.
+    `buttons` / `edit_buttons` hold the button of each of those (None = no button).
     `blocked_chats` answer 403 like a user who blocked the bot.
     """
 
@@ -58,12 +59,14 @@ class FakeNotifier:
         self.edits: list[tuple[int, str]] = []
         self.sent_to: list[tuple[int, str]] = []
         self.edits_to: list[tuple[int, int, str]] = []
+        self.buttons: list = []
+        self.edit_buttons: list = []
         self.attempts = 0
         self.edit_attempts = 0
         self.first_id = first_id
         self.blocked_chats = set(blocked_chats)
 
-    def send(self, chat_id, text):
+    def send(self, chat_id, text, button=None):
         self.attempts += 1
         assert utf16_len(text) <= MESSAGE_LIMIT
         if chat_id in self.blocked_chats:
@@ -73,11 +76,12 @@ class FakeNotifier:
                   else SendResult(ok=True, message_id=self.first_id + self.attempts))
         if result.ok:
             self.sent_to.append((chat_id, text))
+            self.buttons.append(button)
             if chat_id == OWNER:
                 self.sent.append(text)
         return result
 
-    def edit(self, chat_id, message_id, text):
+    def edit(self, chat_id, message_id, text, button=None):
         self.edit_attempts += 1
         assert utf16_len(text) <= MESSAGE_LIMIT
         if chat_id in self.blocked_chats:
@@ -86,6 +90,7 @@ class FakeNotifier:
         result = self.edit_outcomes.pop(0) if self.edit_outcomes else SendResult(ok=True, message_id=message_id)
         if result.ok:
             self.edits_to.append((chat_id, message_id, text))
+            self.edit_buttons.append(button)
             if chat_id == OWNER:
                 self.edits.append((message_id, text))
         return result
@@ -144,30 +149,98 @@ def test_region_list_formatting():
     assert format_regions(REGIONS[:20], 21) == "Ahmedabad, Ajmer, Bengaluru +17 more"
 
 
-# --- message splitting ----------------------------------------------------
+# --- the layout -------------------------------------------------------------
 
-def test_blocks_are_packed_into_few_messages_under_the_limit():
-    # Hindi + emoji: emoji count double in Telegram's UTF-16 length.
-    blocks = [Block(f"<b>परिणाम सूचना {i}</b> " + "x" * 300, notice_ids=[i], is_notice=True)
-              for i in range(60)]
-    messages = pack_messages(blocks)
-    assert all(utf16_len(m.text) <= MESSAGE_LIMIT for m in messages)
-    # Every block appears exactly once, in order.
-    assert [b.notice_ids[0] for m in messages for b in m.blocks] == list(range(60))
-    # As few messages as possible: each one (except the last) is nearly full.
-    total = sum(utf16_len(b.text) + 2 for b in blocks)
-    assert len(messages) <= total // (MESSAGE_LIMIT - 400) + 1
-    assert messages[0].text.startswith("<b>") and f"(part 1/{len(messages)})" in messages[0].text
-
-
-def test_single_small_batch_is_one_message_without_part_numbers():
-    messages = pack_messages([Block("a", is_notice=True), Block("b", is_notice=True)])
-    assert len(messages) == 1
-    assert messages[0].text.startswith("<b>2 new notices</b>\n\n")
-    assert "part" not in messages[0].text
+def test_alert_layout_board_and_stage_then_title_then_facts(store):
+    store.add_new(national("(06/2024) Selection List (19-12-2026)", regions=["Prayagraj", "Mumbai", "Patna"]))
+    notifier = FakeNotifier()
+    dispatch(store, notifier, SOURCES, ACCESS)
+    header, blank, title, blank2, *facts = notifier.sent[0].split("\n")
+    assert header == "<b>RRB  |  Selection list</b>"
+    assert (blank, blank2) == ("", "")
+    assert title == "(06/2024) Selection List (19-12-2026)"
+    assert facts[0] == "Regions: Mumbai, Patna, Prayagraj"
+    assert facts[1].startswith("Found: ") and "IST" not in facts[1] and len(facts) == 2
+    # The link is a button, never in the text.
+    assert "href" not in notifier.sent[0] and "http" not in notifier.sent[0]
+    button = notifier.buttons[0]
+    assert button.text == BUTTON_TEXT == "Open notice"
+    assert button.url == url_for("Mumbai")
 
 
-def test_long_title_is_truncated_so_a_block_always_fits(store):
+def test_regions_list_the_readers_own_first_then_where_it_was_found_then_the_rest():
+    from exam_alert.alerts import Catalog, NoticeGroup, ordered_regions
+    catalog = Catalog.from_sources(SOURCES)
+    names = [f"RRB {r}" for r in ("Ajmer", "Mumbai", "Patna", "Prayagraj", "Bhopal", "Chennai")]
+    g = NoticeGroup(key="k", title="t", category=None, url="u", first_seen=T0, sources=names,
+                    first_source="RRB Prayagraj")
+    assert ordered_regions(g, catalog) == ["Prayagraj", "Ajmer", "Bhopal", "Chennai", "Mumbai", "Patna"]
+    assert ordered_regions(g, catalog, ["RRB Patna", "RRB Mumbai", "RRB Kolkata"]) == \
+        ["Patna", "Mumbai", "Prayagraj", "Ajmer", "Bhopal", "Chennai"]          # Kolkata: not on this notice
+    assert ordered_regions(g, catalog, ["RRB Prayagraj"]) == ["Prayagraj", "Ajmer", "Bhopal", "Chennai",
+                                                              "Mumbai", "Patna"]
+
+
+def test_each_chat_sees_its_own_regions_first_and_all_21_stays_all_21(store):
+    from exam_alert.subscriptions import Filters
+    store.save_user(OWNER, Filters(all=True, boards=["rrb"], regions=["RRB Patna", "RRB Mumbai"]))
+    store.add_new([Notice("(06/2024) Exam Results (19-12-2026)", url_for("Prayagraj"), "RRB Prayagraj",
+                          seen_at=T0 - timedelta(minutes=1))])
+    store.add_new(national("(06/2024) Exam Results (19-12-2026)", regions=["Ajmer", "Mumbai", "Patna", "Ranchi"]))
+    notifier = FakeNotifier()
+    dispatch(store, notifier, SOURCES, ACCESS)
+    assert "\nRegions: Patna, Mumbai, Prayagraj +2 more\n" in notifier.sent[0]
+    assert notifier.buttons[0].url == url_for("Prayagraj")          # the button opens where it was found
+    store.add_new(national("(07/2024) Exam Results (19-12-2026)"))
+    dispatch(store, notifier, SOURCES, ACCESS)
+    assert "\nRegions: All 21 regions\n" in notifier.sent[1]
+
+
+def test_one_region_says_region_and_the_button_has_a_working_link(store):
+    store.add_new(national("(05/2026) E-Call Letters (19-11-2026)", regions=["Malda"]))
+    notifier = FakeNotifier()
+    dispatch(store, notifier, SOURCES, ACCESS)
+    assert notifier.sent[0].startswith("<b>RRB  |  Admit card</b>")
+    assert "\nRegion: Malda\n" in notifier.sent[0]
+    assert notifier.buttons[0].url.startswith("https://rrb.indianrailways.gov.in/getdata?loc=malda&")
+
+
+def test_each_notice_is_its_own_message(store):
+    for i in range(5):
+        store.add_new([Notice(f"({i:02d}/2026) Exam Results (19-12-2026)", url_for("Mumbai", f"{i:02d}/2026"),
+                              "RRB Mumbai", seen_at=T0 + timedelta(seconds=i))])
+    notifier = FakeNotifier()
+    report = dispatch(store, notifier, SOURCES, ACCESS)
+    assert report.messages_sent == 5 and report.notices_alerted == 5
+    assert [t.split("\n")[2] for t in notifier.sent] == [f"({i:02d}/2026) Exam Results (19-12-2026)"
+                                                         for i in range(5)]   # oldest first
+    assert all(t.count("Exam Results") == 1 for t in notifier.sent)
+    assert [b.url for b in notifier.buttons] == [url_for("Mumbai", f"{i:02d}/2026") for i in range(5)]
+    assert sent(store) == 5 and pending(store) == 0
+    layouts = {r[0] for r in store.conn.execute("SELECT layout FROM alert_messages")}
+    assert layouts == {LAYOUT}
+
+
+def test_several_failing_sources_are_one_warning_and_a_check_in_is_its_own_message():
+    def item(i, kind, source=None, detail=None):
+        return OutboxItem(id=i, kind=kind, source=source, detail=detail, created_at=T0, wait_for_cycle=True)
+    down = '{"failures": 5, "error": "ConnectionError: timed out", "since": "%s"}' % T0.isoformat()
+    labels = {f"RRB {r}": r for r in REGIONS}
+    msgs = outbox_messages([item(1, "source_down", "RRB Mumbai", down), item(2, "heartbeat", detail="check-in"),
+                            item(3, "source_down", "RRB Patna", down)], labels)
+    assert [m.outbox_ids for m in msgs] == [[1, 3], [2]]
+    assert msgs[0].text.startswith("<b>Warning: 2 sources are failing</b>\n\n<b>Mumbai</b>\n5 failed checks")
+    one = outbox_messages([item(1, "source_down", "RRB Mumbai", down)], labels)[0].text
+    assert one.startswith("<b>Warning: Mumbai is failing</b>\n\nFailed checks: 5 in a row\nSince: ")
+    # 21 regions failing with long errors: split into parts, each part carries its own items.
+    long = '{"failures": 5, "error": "%s", "since": "%s"}' % ("x" * 400, T0.isoformat())
+    many = outbox_messages([item(i, "source_down", f"RRB {r}", long) for i, r in enumerate(REGIONS)], labels)
+    assert len(many) > 1 and all(utf16_len(m.text) <= MESSAGE_LIMIT for m in many)
+    assert sorted(i for m in many for i in m.outbox_ids) == list(range(21))
+    assert "(part 1/" in many[0].text
+
+
+def test_long_title_is_truncated_so_a_message_always_fits(store):
     store.add_new([Notice("A" * 5000, url_for("Mumbai"), "RRB Mumbai", seen_at=T0)])
     check_all(store)
     notifier = FakeNotifier()
@@ -185,12 +258,10 @@ def test_national_notice_becomes_one_alert_listing_all_regions(store):
 
     assert report.messages_sent == 1 and report.notices_alerted == 1
     text = notifier.sent[0]
-    assert text.count("Link: ") == 1
+    assert text.startswith("<b>RRB  |  Result</b>")
     assert "(07/2026) Exam Results (16-11-2026)" in text
-    assert "Appeared on: All 21 regions" in text
-    assert "Stage: Post-exam" in text
-    assert 'href="https://rrb.indianrailways.gov.in/getdata?loc=ahmedabad&amp;cenum=07/2026' in text
-    assert "IST" in text
+    assert "Regions: All 21 regions" in text
+    assert notifier.buttons == [notifier.buttons[0]] and notifier.buttons[0].url == url_for("Ahmedabad")
     assert sent(store) == 21           # every region row is tracked as sent
     assert pending(store) == 0
 
@@ -204,7 +275,7 @@ def test_first_sighting_on_one_region_is_sent_immediately(store):
 
     report = dispatch(store, notifier, SOURCES, ACCESS)
     assert report.messages_sent == 1 and report.notices_alerted == 1
-    assert "Appeared on: Chandigarh" in notifier.sent[0]
+    assert "Region: Chandigarh" in notifier.sent[0]
     row = store.conn.execute("SELECT chat_id, state, message_id FROM deliveries").fetchone()
     assert row["chat_id"] == OWNER and row["state"] == "sent" and row["message_id"] == 101
     saved = store.conn.execute("SELECT message_id, last_text FROM alert_messages").fetchone()
@@ -223,9 +294,12 @@ def test_more_regions_edit_the_same_message_instead_of_a_new_alert(store):
     assert report.merged == 1 and report.edits_made == 1
     message_id, text = notifier.edits[0]
     assert message_id == 101
-    assert "Appeared on: Chandigarh, Mumbai" in text
-    assert text.splitlines()[0] == notifier.sent[0].splitlines()[0]    # same header
-    assert "CEN 05/2026 Admit Card" in text and "Open notice" in text
+    assert "Regions: Chandigarh, Mumbai" in text
+    assert text.splitlines()[:3] == notifier.sent[0].splitlines()[:3]    # same header and title
+    assert text.splitlines()[4:] == ["Regions: Chandigarh, Mumbai"] + notifier.sent[0].splitlines()[5:]
+    assert "CEN 05/2026 Admit Card" in text
+    # Every edit sends the button again (an edit without it would remove it).
+    assert notifier.edit_buttons == notifier.buttons and notifier.edit_buttons[0].text == "Open notice"
 
     dispatch(store, notifier, SOURCES, ACCESS, now=now + timedelta(minutes=10))
     assert len(notifier.edits) == 1                      # nothing changed: no edit
@@ -290,10 +364,10 @@ def test_new_region_after_three_hours_gets_a_short_separate_alert(store):
     assert notifier.edits == [] and len(notifier.sent) == 2
     assert report.late_regions == 1 and report.merged == 0
     late = notifier.sent[1]
-    assert late.startswith("<b>1 notice on a new region</b>")
-    assert "New region for a notice first alerted" in late
-    assert "Appeared on: Ranchi" in late and "Patna" not in late
-    assert "loc=ranchi" in late                       # that region's own link
+    assert late.startswith("<b>RRB  |  Result</b>")
+    assert late.splitlines()[-1].startswith("Late region: first alerted ")
+    assert "Region: Ranchi" in late and "Patna" not in late
+    assert "loc=ranchi" in notifier.buttons[1].url       # that region's own link
     assert sent(store) == 2
 
     # More regions within 3 h of the late alert are edited into IT, not the original.
@@ -303,7 +377,8 @@ def test_new_region_after_three_hours_gets_a_short_separate_alert(store):
     assert len(notifier.sent) == 2 and report.edits_made == 1
     message_id, text = notifier.edits[0]
     assert message_id == 102
-    assert "Appeared on: Ranchi, Secunderabad" in text and "first alerted" in text
+    assert "Regions: Ranchi, Secunderabad" in text and "Late region: first alerted" in text
+    assert notifier.edit_buttons[0] == notifier.buttons[1]
 
 
 def test_region_already_recorded_never_alerts_again(store):
@@ -351,7 +426,7 @@ def test_late_region_alert_is_sent_once_even_across_a_failure_and_restart(tmp_pa
         n = FakeNotifier(first_id=500)
         assert s.add_new(national("CEN 10/2026 Result", regions=["Mumbai", "Patna"], seen_at=later)) == []
         dispatch(s, n, SOURCES, ACCESS, now=later + timedelta(minutes=1))
-        assert len(n.sent) == 1 and "Appeared on: Patna" in n.sent[0]
+        assert len(n.sent) == 1 and "Region: Patna" in n.sent[0]
 
     with NoticeStore(db, owner_chat_id=OWNER) as s:                       # another restart: nothing to send
         n = FakeNotifier(first_id=600)
@@ -370,8 +445,15 @@ def test_redated_link_says_update_with_the_most_recent_older_date(store):
     store.add_new([Notice("(06/2024) Document Verification (21-11-2026)", LINK, "RRB Siliguri")])
     notifier = FakeNotifier()
     dispatch(store, notifier, SOURCES, ACCESS)
-    assert "Update: previous entry 15 Nov 2026" in notifier.sent[0]
+    assert "\nUpdate: previous entry 15 Nov" in notifier.sent[0]
     assert notifier.sent[0].count("Update:") == 1
+
+
+def test_dates_leave_out_the_year_only_when_it_is_this_year():
+    from datetime import date
+    from exam_alert.alerts import fmt_day
+    assert fmt_day(date(2026, 11, 15), today=date(2026, 12, 19)) == "15 Nov"
+    assert fmt_day(date(2025, 12, 30), today=date(2026, 1, 2)) == "30 Dec 2025"
 
 
 def test_no_update_line_for_a_new_link_or_other_region_or_newer_date(store):
@@ -400,11 +482,11 @@ def test_update_line_survives_edits(store):
                           seen_at=now)])
     notifier = FakeNotifier()
     dispatch(store, notifier, SOURCES, ACCESS, now=now)
-    assert "Update: previous entry 6 Nov 2026" in notifier.sent[0]
+    assert "\nUpdate: previous entry 6 Nov" in notifier.sent[0]
     store.add_new([Notice("(06/2026) Special Notice (26-11-2026)", url_for("Mumbai", "06/2026"), "RRB Mumbai",
                           seen_at=now)])
     dispatch(store, notifier, SOURCES, ACCESS, now=now + timedelta(minutes=1))
-    assert "Malda, Mumbai" in notifier.edits[0][1] and "Update: previous entry 6 Nov 2026" in notifier.edits[0][1]
+    assert "Malda, Mumbai" in notifier.edits[0][1] and "\nUpdate: previous entry 6 Nov" in notifier.edits[0][1]
 
 
 def test_failed_edits_are_logged_and_never_resend(store, caplog):
@@ -560,15 +642,6 @@ def test_notice_and_health_messages_are_sent_separately(store):
     assert len(notifier.sent) == 2
     assert "CEN 03/2026" in notifier.sent[0] and "check-in" not in notifier.sent[0]
     assert "check-in" in notifier.sent[1]
-
-
-def test_room_is_kept_for_the_region_list_to_grow():
-    for n in (10, 20):
-        blocks = [Block("x" * 300, notice_ids=[i], is_notice=True, group_key=str(i), reserve=60)
-                  for i in range(n)]
-        for m in pack_messages(blocks):
-            grown = utf16_len(m.text) + 60 * len(m.blocks)
-            assert grown <= MESSAGE_LIMIT
 
 
 def test_cycle_complete_rule():

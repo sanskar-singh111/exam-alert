@@ -1,4 +1,5 @@
-"""Upgrading the live database (schema v3, copied from the VM) to per-user alerts (v4)."""
+"""Upgrading the live database: schema v3 (copied from the VM) to per-user alerts (v4), and
+v6 to v7 (one notice per message), where old alert messages must never be edited."""
 
 import sqlite3
 from datetime import timedelta
@@ -6,7 +7,7 @@ from pathlib import Path
 
 import pytest
 
-from exam_alert.alerts import Catalog, dispatch, render_alert
+from exam_alert.alerts import LAYOUT, dispatch
 from exam_alert.models import Notice, group_key, notice_hash, utc_now
 from exam_alert.storage import SCHEMA_VERSION, MigrationError, NoticeStore
 from exam_alert.subscriptions import Access, Filters
@@ -89,28 +90,25 @@ def test_migration_keeps_every_row_and_makes_history_the_owners(tmp_path):
         assert table_counts(db) == before
 
 
-def test_after_migration_nothing_is_realerted_and_edits_still_work(tmp_path):
+def test_after_migration_nothing_is_realerted_or_edited(tmp_path):
     db = tmp_path / "vm.db"
     make_v3_db(db)
     with NoticeStore(db, owner_chat_id=OWNER) as s:
         access = Access(owner=OWNER, allowed=frozenset({2001}))
         s.save_user(2001, Filters(all=True))
-        catalog = Catalog.from_sources(SOURCES)
-        for msg in s.editable_alert_messages(sent_after=NOW - timedelta(hours=3)):   # as Telegram shows it
-            text = render_alert(s, msg, catalog)
-            with s.conn:
-                s.conn.execute("UPDATE alert_messages SET last_text = ? WHERE message_id = ?", (text, msg.message_id))
         n = FakeNotifier()
         dispatch(s, n, SOURCES, access)
         assert n.attempts == 0 and n.edit_attempts == 0     # no re-alerts or edits after the upgrade
 
-        # A new region for the recent alert: the owner's old message 39 is edited.
+        # A new region for the recent alert: recorded on the owner's old message 39, which
+        # stays exactly as it is (it was sent in the old layout).
         s.add_new([Notice("(08/2025) Exam Results (27-11-2026)", url_for("Ranchi"), "RRB Ranchi",
                           category="Post-exam (answer keys, results)")])
         report = dispatch(s, n, SOURCES, access)
-        assert report.edits_made == 1 and n.edits[0][0] == 39 and "Mumbai, Patna, Ranchi" in n.edits[0][1]
+        assert report.edits_made == 0 and n.edit_attempts == 0 and report.merged == 1
+        assert s.conn.execute("SELECT last_text FROM alert_messages WHERE message_id = 39").fetchone()[0] == "old text"
         # The new user never got the original alert, so for them it is a first sighting.
-        assert len(n.texts_for(2001)) == 1 and "Appeared on: Ranchi" in n.texts_for(2001)[0]
+        assert len(n.texts_for(2001)) == 1 and "Region: Ranchi" in n.texts_for(2001)[0]
         assert n.sent == []
 
         # A title known only from the baseline still never alerts anyone.
@@ -135,3 +133,51 @@ def test_migration_needs_the_owner_and_changes_nothing_without_it(tmp_path):
 def test_fresh_database_needs_no_owner(tmp_path):
     with NoticeStore(tmp_path / "new.db") as s:
         assert s.conn.execute("PRAGMA user_version").fetchone()[0] == SCHEMA_VERSION
+
+
+def make_v6_db(path: Path, recent_messages: int = 5) -> None:
+    """A database as the VM had it before v7: recent alerts in the old layout, with no layout column."""
+    with NoticeStore(path, owner_chat_id=OWNER) as s:
+        for src in SOURCES:
+            s.mark_baselined(src.name)
+        for i in range(recent_messages):
+            title = f"(0{i}/2026) Exam Results (19-12-2026)"
+            s.add_new([Notice(title, url_for("Mumbai", f"0{i}/2026"), "RRB Mumbai", seen_at=NOW - timedelta(hours=1))])
+            s.hand_out(lambda rows, users: ([], {r.id: [OWNER] for r in rows}))
+            ids = [r.id for r in s.pending_deliveries(OWNER)]
+            s.record_alert_message(OWNER, 500 + i, "<b>1 new notice</b>", [group_key(title)],
+                                   f"<b>1 new notice</b>\n\n<b>{title}</b>\nAppeared on: Mumbai", ids,
+                                   when=NOW - timedelta(hours=1))
+        s.conn.execute("ALTER TABLE alert_messages DROP COLUMN layout")
+        s.conn.execute("PRAGMA user_version = 6")
+        s.conn.commit()
+
+
+def test_deploying_the_new_layout_edits_no_old_message_and_sends_nothing_again(tmp_path):
+    """The deploy itself: 5 alerts from the last hour (old layout), then the new code starts."""
+    db = tmp_path / "vm.db"
+    make_v6_db(db)
+    with NoticeStore(db, owner_chat_id=OWNER) as s:
+        assert s.conn.execute("PRAGMA user_version").fetchone()[0] == SCHEMA_VERSION == 7
+        assert {r[0] for r in s.conn.execute("SELECT layout FROM alert_messages")} == {1}
+        texts = dict(s.conn.execute("SELECT message_id, last_text FROM alert_messages").fetchall())
+        n = FakeNotifier()
+        report = dispatch(s, n, SOURCES, Access(owner=OWNER))
+        assert n.attempts == 0 and n.edit_attempts == 0 and report.edits_waiting == 0
+        # Every one of them shows up on more regions: still no edit, no new alert.
+        for i in range(5):
+            s.add_new([Notice(f"(0{i}/2026) Exam Results (19-12-2026)", url_for(r, f"0{i}/2026"), f"RRB {r}")
+                       for r in ("Patna", "Ranchi")])
+        for minutes in (0, 3, 10):
+            dispatch(s, n, SOURCES, Access(owner=OWNER), now=utc_now() + timedelta(minutes=minutes))
+        assert n.attempts == 0 and n.edit_attempts == 0
+        assert dict(s.conn.execute("SELECT message_id, last_text FROM alert_messages").fetchall()) == texts
+        assert s.count_deliveries(OWNER, "merged") == 10 and s.count_deliveries(OWNER, "pending") == 0
+        # A brand-new notice after the deploy uses the new layout, and it can be edited.
+        s.add_new([Notice("(09/2026) Selection List (19-12-2026)", url_for("Mumbai", "09/2026"), "RRB Mumbai")])
+        dispatch(s, n, SOURCES, Access(owner=OWNER))
+        assert len(n.sent) == 1 and n.sent[0].startswith("<b>RRB  |  Selection list</b>")
+        assert s.conn.execute("SELECT layout FROM alert_messages ORDER BY sent_at DESC").fetchone()[0] == LAYOUT
+        s.add_new([Notice("(09/2026) Selection List (19-12-2026)", url_for("Patna", "09/2026"), "RRB Patna")])
+        report = dispatch(s, n, SOURCES, Access(owner=OWNER), now=utc_now() + timedelta(seconds=30))
+        assert report.edits_made == 1 and n.edit_attempts == 1 and "Regions: Mumbai, Patna" in n.edits[0][1]

@@ -26,6 +26,8 @@ class Sent:
     text: str
     at: float
     edits: list[str] = field(default_factory=list)
+    markup: dict | None = None                                   # reply_markup it was sent with
+    edit_markups: list[dict | None] = field(default_factory=list)   # reply_markup of each edit
 
 
 class FakeTelegram:
@@ -90,7 +92,8 @@ class FakeTelegram:
                 return 403, {"ok": False, "error_code": 403, "description": "Forbidden: bot was blocked by the user"}
             if method == "sendMessage":
                 self._next_id[chat] = self._next_id.get(chat, 0) + 1
-                msg = Sent(chat, self._next_id[chat], body.get("text", ""), time.monotonic())
+                msg = Sent(chat, self._next_id[chat], body.get("text", ""), time.monotonic(),
+                           markup=body.get("reply_markup"))
                 self.messages.append(msg)
                 self.lock.notify_all()
                 return 200, {"ok": True, "result": {"message_id": msg.message_id, "chat": {"id": chat}}}
@@ -104,6 +107,7 @@ class FakeTelegram:
                     return 400, {"ok": False, "error_code": 400,
                                  "description": "Bad Request: message is not modified"}
                 msg.edits.append(body.get("text", ""))
+                msg.edit_markups.append(body.get("reply_markup"))
                 self.lock.notify_all()
                 return 200, {"ok": True, "result": {"message_id": msg.message_id}}
             if method == "getUpdates":

@@ -1,7 +1,7 @@
 # Sources to watch. Each entry needs: name, url, selector, check_interval_minutes.
 #
 #   name      unique ID; it is stored in the database, so don't rename it.
-#   label     optional short name used in alerts ("Appeared on: Chandigarh, ...").
+#   label     optional short name used in alerts ("Regions: Chandigarh, ...").
 #   board     optional exam board, "rrb" (default) or "upsc". People choose boards with /exam;
 #             everyone who used the bot before boards existed gets RRB only.
 #   selector  CSS selector matching ONE element per notice. If it matches an <a>,

@@ -24,11 +24,11 @@ class PerChatIds(FakeNotifier):
         super().__init__(**kw)
         self.next_id: dict[int, int] = {}
 
-    def send(self, chat_id, text):
+    def send(self, chat_id, text, button=None):
         if not self.outcomes and chat_id not in self.blocked_chats:
             self.next_id[chat_id] = self.next_id.get(chat_id, 0) + 1
             self.outcomes.append(SendResult(ok=True, message_id=self.next_id[chat_id]))
-        return super().send(chat_id, text)
+        return super().send(chat_id, text, button)
 
 
 @pytest.fixture
@@ -80,8 +80,8 @@ def test_health_messages_and_check_ins_go_to_the_owner_only(store):
     store.enqueue("source_down", "RRB Patna", '{"failures": 5, "error": "x"}', wait_for_cycle=False)
     n = PerChatIds()
     dispatch(store, n, SOURCES, ACCESS)
-    assert n.texts_for(ALICE) == [] and len(n.texts_for(OWNER)) == 1
-    assert "check-in" in n.texts_for(OWNER)[0] and "is failing" in n.texts_for(OWNER)[0]
+    assert n.texts_for(ALICE) == [] and len(n.texts_for(OWNER)) == 2      # each its own message
+    assert "check-in" in n.texts_for(OWNER)[0] and "is failing" in n.texts_for(OWNER)[1]
 
 
 def test_a_chat_no_longer_allowed_gets_nothing(store):
@@ -117,7 +117,7 @@ def test_second_region_edits_each_chats_own_message(store):
     assert n.attempts == 2 and report.edits_made == 2
     for chat in (OWNER, ALICE):
         [(mid, text)] = n.edits_for(chat)
-        assert mid == 1 and "Appeared on: Mumbai, Patna" in text
+        assert mid == 1 and "Regions: Mumbai, Patna" in text
 
 
 def test_a_region_filtered_user_gets_a_new_alert_when_their_region_posts(store):
@@ -131,7 +131,7 @@ def test_a_region_filtered_user_gets_a_new_alert_when_their_region_posts(store):
     store.add_new([notice("Mumbai", seen_at=now + timedelta(minutes=1))])
     dispatch(store, n, SOURCES, ACCESS, now=now + timedelta(minutes=1))
     [alice] = n.texts_for(ALICE)
-    assert "Appeared on: Mumbai" in alice and "Chandigarh" not in alice
+    assert "Region: Mumbai" in alice and "Chandigarh" not in alice
     assert "Chandigarh, Mumbai" in n.edits_for(OWNER)[0][1] and len(n.texts_for(OWNER)) == 1
 
 
@@ -152,8 +152,8 @@ def test_edits_are_debounced_per_chat_and_stop_after_three_hours(store):
     report = dispatch(store, n, SOURCES, ACCESS, now=later)
     assert report.late_regions == 2
     for chat in (OWNER, ALICE):
-        assert n.texts_for(chat)[-1].startswith("<b>1 notice on a new region</b>")
-        assert "Appeared on: Jammu" in n.texts_for(chat)[-1]
+        assert "\nLate region: first alerted " in n.texts_for(chat)[-1]
+        assert "\nRegion: Jammu\n" in n.texts_for(chat)[-1]
 
 
 def test_nothing_is_sent_twice_after_a_restart(tmp_path):
@@ -246,10 +246,10 @@ def test_a_stop_during_the_send_keeps_nothing(store):
     store.add_new([notice("Mumbai")])
 
     class StopsWhileSending(PerChatIds):
-        def send(self, chat_id, text):
+        def send(self, chat_id, text, button=None):
             if chat_id == ALICE:
                 store.delete_user(ALICE)
-            return super().send(chat_id, text)
+            return super().send(chat_id, text, button)
 
     dispatch(store, StopsWhileSending(), SOURCES, ACCESS)
     for table in ("users", "deliveries", "alert_messages"):

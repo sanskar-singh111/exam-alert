@@ -46,7 +46,23 @@ def test_start_help_and_welcome_say_the_bot_is_unofficial(store):
     bot = CommandHandler(store, SOURCES, Access(owner=OWNER, allowed=frozenset({ALICE})))
     for reply in (bot.handle(ALICE, "/start"), bot.handle(ALICE, "/help"), WELCOME_ALLOWED):
         assert reply.endswith(UNOFFICIAL)
-    assert "not affiliated with RRB, UPSC, Indian Railways or any government body" in UNOFFICIAL
+    assert "not affiliated with RRB, UPSC, Indian Railways or any government body" in " ".join(UNOFFICIAL.split())
+
+
+def test_start_help_and_welcome_have_short_lines_for_phones(store):
+    import re
+    from exam_alert.config import SourceConfig
+    upsc = SourceConfig(name="UPSC", label="UPSC", url="https://www.upsc.gov.in/home/", selector="x",
+                        check_interval_minutes=15, adapter="upsc_whats_new", board="upsc")
+    for sources in (SOURCES, SOURCES + [upsc]):              # RRB only, and RRB + UPSC (the live bot)
+        store.delete_user(ALICE)
+        bot = CommandHandler(store, sources, Access(owner=OWNER, allowed=frozenset({ALICE})))
+        texts = {"start (new)": bot.handle(ALICE, "/start"), "start (again)": bot.handle(ALICE, "/start"),
+                 "help": bot.handle(ALICE, "/help"), "help (owner)": bot.handle(OWNER, "/help"),
+                 "start (owner)": bot.handle(OWNER, "/start"), "welcome": WELCOME_ALLOWED}
+        for name, text in texts.items():
+            for line in re.sub(r"<[^>]+>", "", text).splitlines():
+                assert len(line) <= 45, (name, line)
     assert "/privacy" in bot.handle(ALICE, "/help") and "/terms" in bot.handle(ALICE, "/help")
 
 

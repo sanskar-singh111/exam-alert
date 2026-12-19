@@ -85,7 +85,10 @@ def test_two_users_with_different_filters(tmp_path, fake):
         runner._check(mumbai)
         owner_alert, a_alert = fake.to(OWNER)[-1], fake.to(USER_A)[-1]
         assert NOTICE in owner_alert.text and NOTICE in a_alert.text
-        assert "Appeared on: Mumbai" in owner_alert.text and "Appeared on: Mumbai" in a_alert.text
+        assert "Region: Mumbai" in owner_alert.text and "Region: Mumbai" in a_alert.text
+        button = owner_alert.markup["inline_keyboard"][0][0]
+        assert button["text"] == "Open notice" and button["url"].startswith("https://")
+        assert a_alert.markup == owner_alert.markup and "http" not in owner_alert.text
         assert all(NOTICE not in m.text for m in fake.to(USER_B))
         assert len(fake.messages) == replies_before + 2
 
@@ -93,8 +96,10 @@ def test_two_users_with_different_filters(tmp_path, fake):
         fetcher.pages[patna.url] = page((OLD, "Patna"), (NOTICE, "Patna"))
         runner._check(patna)
         assert owner_alert.edits and a_alert.edits
-        assert "Appeared on: Mumbai, Patna" in owner_alert.edits[-1]
-        assert "Appeared on: Mumbai, Patna" in a_alert.edits[-1]
+        assert "Regions: Mumbai, Patna" in owner_alert.edits[-1]
+        assert "Regions: Mumbai, Patna" in a_alert.edits[-1]
+        assert owner_alert.edit_markups[-1] == owner_alert.markup     # the button survives the edit
+        assert a_alert.edit_markups[-1] == a_alert.markup
         assert len(fake.messages) == replies_before + 2                   # edits, no new messages
         assert all(NOTICE not in m.text for m in fake.to(USER_B))
 

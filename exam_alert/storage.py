@@ -13,7 +13,7 @@ from typing import Callable, Iterable
 from .models import Notice, group_key, utc_now
 from .subscriptions import Filters
 
-SCHEMA_VERSION = 6
+SCHEMA_VERSION = 7
 
 # Status of a notice row (one row = one title + link on one region's page):
 #   baseline  recorded silently on a source's first check; never alerted
@@ -184,6 +184,12 @@ def _migrate_users_to_v6(conn: sqlite3.Connection) -> int:
     return changed
 
 
+# v7: one notice per message, in a new layout. Each alert message records the layout it
+# was sent in; messages from before (layout 1) keep their text and are never edited
+# again, so a deploy never rewrites alerts people already have.
+_MIGRATE_TO_V7 = "ALTER TABLE alert_messages ADD COLUMN layout INTEGER NOT NULL DEFAULT 1"
+
+
 class MigrationError(RuntimeError):
     pass
 
@@ -310,6 +316,13 @@ class NoticeStore:
             with self._tx():
                 _migrate_users_to_v6(self.conn)
                 self.conn.execute("PRAGMA user_version = 6")
+            version = 6
+        if version < 7:
+            with self._tx():
+                columns = {r["name"] for r in self.conn.execute("PRAGMA table_info(alert_messages)")}
+                if "layout" not in columns:
+                    self.conn.execute(_MIGRATE_TO_V7)
+                self.conn.execute("PRAGMA user_version = 7")
 
     @contextmanager
     def _tx(self):
@@ -461,7 +474,8 @@ class NoticeStore:
     # --- Telegram messages that carry notices -----------------------------
 
     def record_alert_message(self, chat_id: int, message_id: int, header: str, group_keys: list[str],
-                             text: str, notice_ids: Iterable[int], when: datetime | None = None) -> bool:
+                             text: str, notice_ids: Iterable[int], when: datetime | None = None,
+                             layout: int = 1) -> bool:
         """After Telegram confirmed a message: mark its rows sent and remember it for edits.
 
         One transaction, so a row is never "sent" without its message (or the reverse).
@@ -477,15 +491,17 @@ class NoticeStore:
                 "WHERE notice_id = ? AND chat_id = ?",
                 [(when_s, message_id, i, chat_id) for i in notice_ids])
             self.conn.execute(
-                "INSERT OR REPLACE INTO alert_messages (chat_id, message_id, header, group_keys, sent_at, last_text) "
-                "VALUES (?, ?, ?, ?, ?, ?)", (chat_id, message_id, header, json.dumps(group_keys), when_s, text))
+                "INSERT OR REPLACE INTO alert_messages (chat_id, message_id, header, group_keys, sent_at, last_text,"
+                " layout) VALUES (?, ?, ?, ?, ?, ?, ?)",
+                (chat_id, message_id, header, json.dumps(group_keys), when_s, text, layout))
         return True
 
-    def editable_alert_messages(self, sent_after: datetime) -> list[AlertMessage]:
+    def editable_alert_messages(self, sent_after: datetime, layout: int) -> list[AlertMessage]:
+        """Recent alert messages that may still be edited: only those sent in `layout`."""
         rows = self.conn.execute(
             "SELECT m.* FROM alert_messages m LEFT JOIN users u ON u.chat_id = m.chat_id "
-            "WHERE m.closed = 0 AND m.sent_at > ? AND COALESCE(u.blocked, 0) = 0 ORDER BY m.sent_at",
-            (_utc_iso(sent_after),)).fetchall()
+            "WHERE m.closed = 0 AND m.sent_at > ? AND m.layout = ? AND COALESCE(u.blocked, 0) = 0 "
+            "ORDER BY m.sent_at", (_utc_iso(sent_after), layout)).fetchall()
         return [AlertMessage(chat_id=r["chat_id"], message_id=r["message_id"], header=r["header"],
                              group_keys=json.loads(r["group_keys"]), sent_at=_dt(r["sent_at"]),
                              last_text=r["last_text"], last_edit_at=_dt(r["last_edit_at"]),

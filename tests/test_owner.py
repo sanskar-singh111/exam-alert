@@ -300,9 +300,9 @@ def test_status_has_everything_the_owner_needs(bot, store, tmp_path):
     store.record_check("RRB Patna", ok=True, when=utc_now() - timedelta(days=2))   # not today
     bot.started_at = utc_now() - timedelta(hours=26, minutes=5)
     reply = bot.handle(OWNER, "/status")
-    assert "Running for 1 d 2 h" in reply
+    assert "<b>Running</b>\nApp: up 1 d 2 h (since " in reply
     assert "Code: abc1234 (2 Dec 2026)" in reply
-    assert "Today (IST): 2 checks, 1 failed" in reply
+    assert "<b>Today (IST)</b>\nChecks: 2 (1 failed)" in reply
     assert "Last alert: none yet" in reply
     assert "Last backup: notices-2026-12-02.db.gz (2.0 KB)" in reply
     assert "Database: " in reply and "Disk free: " in reply

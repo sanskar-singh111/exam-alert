@@ -33,7 +33,7 @@ def filters(store, chat):
 
 def test_start_creates_the_user_and_explains(bot, store):
     reply = bot.handle(ALICE, "/start")
-    assert "/follow 06/2024" in reply and "won't get alerts" in reply
+    assert "/follow 06/2024" in reply and "Nothing chosen yet, so no alerts." in reply
     assert store.get_user(ALICE).filters == Filters()
     assert "Welcome back" in bot.handle(ALICE, "/start")
     assert "owner" in bot.handle(OWNER, "/start")
@@ -97,7 +97,7 @@ def test_all_clears_filters_and_a_new_filter_turns_all_off(bot, store):
     bot.handle(ALICE, "/follow 06/2024")
     bot.handle(ALICE, "/all")
     assert filters(store, ALICE) == Filters(all=True)
-    assert "every notice" in bot.handle(ALICE, "/list")
+    assert "Every notice from RRB." in bot.handle(ALICE, "/list")
     assert "no longer get everything" in bot.handle(ALICE, "/region Mumbai")
     assert filters(store, ALICE) == Filters(regions=["RRB Mumbai"])
 
@@ -108,8 +108,8 @@ def test_list_shows_every_filter(bot):
     bot.handle(ALICE, "/category post")
     reply = bot.handle(ALICE, "/list")
     assert "CEN: 06/2024" in reply and "Region: Mumbai" in reply and "Stage: Post-exam" in reply
-    assert "matches <b>all</b>" in reply
-    assert "won't get alerts" in bot.handle(BOB, "/list")
+    assert "must match <b>all</b>" in reply
+    assert "Nothing chosen yet, so no alerts." in bot.handle(BOB, "/list")
 
 
 def test_unknown_commands_and_plain_text(bot):

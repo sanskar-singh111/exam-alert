@@ -17,7 +17,7 @@ from exam_alert.models import utc_now
 from exam_alert.scheduler import heartbeat_text, plan_start_times
 from exam_alert.storage import SCHEMA_VERSION, NoticeStore
 from exam_alert.subscriptions import Access
-from exam_alert.telegram import RateLimiter, TelegramNotifier, load_credentials, redact
+from exam_alert.telegram import Button, RateLimiter, TelegramNotifier, load_credentials, redact
 
 from .conftest import FakeFetcher
 from .test_alerts import ACCESS, OWNER, SOURCES, FakeNotifier
@@ -47,14 +47,14 @@ def test_one_warning_after_five_failures_and_one_recovery_message(tmp_path, one_
         dispatch(store, notifier, [one_source], Access(owner=OWNER))
     warnings = [m for m in notifier.sent if "is failing" in m]
     assert len(warnings) == 1
-    assert "5 checks in a row" in warnings[0] and "HTTP 503" in warnings[0]
+    assert "Failed checks: 5 in a row" in warnings[0] and "Last error: FetchError: HTTP 503" in warnings[0]
 
     fetcher.pages[one_source.url] = PAGE
     for _ in range(3):
         check_source(one_source, store, fetcher)
         dispatch(store, notifier, [one_source], Access(owner=OWNER))
     recovered = [m for m in notifier.sent if "working again" in m]
-    assert len(recovered) == 1 and "8 failed checks" in recovered[0]
+    assert len(recovered) == 1 and "It failed 8 checks in a row" in recovered[0]
     assert len(notifier.sent) == 2
 
 
@@ -74,8 +74,8 @@ def test_heartbeat_reports_checks_and_failures(tmp_path):
         store.record_check(s.name, ok=True)
     store.record_check("RRB Patna", ok=False, error="HTTP 503")
     text = heartbeat_text(store, SOURCES, utc_now())
-    assert "22 checks (1 failed)" in text
-    assert "Currently failing: Patna" in text
+    assert "<b>Last 24 hours</b>\nChecks: 22 (1 failed)" in text
+    assert "<b>Sources</b>\nFailing now: Patna" in text
 
 
 # --- Telegram client ------------------------------------------------------
@@ -131,6 +131,31 @@ def test_formatting_rejection_falls_back_to_plain_text():
     assert bot.send(42, '<b>A</b> <a href="https://x.gov.in/a?b=1&amp;c=2">Open</a>').ok
     plain = session.payloads[1]
     assert "parse_mode" not in plain and plain["text"] == "A Open: https://x.gov.in/a?b=1&c=2"
+
+
+BUTTON = Button("Open notice", "https://rrb.indianrailways.gov.in/getdata?loc=mumbai&cenum=06/2024")
+
+
+def test_button_is_sent_with_the_message_and_with_every_edit():
+    bot, session = make_bot([_Resp({"ok": True, "result": {"message_id": 7}}),
+                             _Resp({"ok": True, "result": True})])
+    assert bot.send(42, "<b>RRB  |  Result</b>", button=BUTTON).ok
+    assert bot.edit(42, 7, "<b>RRB  |  Result</b>\n\nmore", button=BUTTON).ok
+    keyboard = {"inline_keyboard": [[{"text": "Open notice", "url": BUTTON.url}]]}
+    assert session.payloads[0]["reply_markup"] == keyboard
+    assert session.payloads[1]["reply_markup"] == keyboard and session.payloads[1]["message_id"] == 7
+    bot, session = make_bot([_Resp({"ok": True, "result": {"message_id": 8}})])
+    assert bot.send(42, "check-in").ok and "reply_markup" not in session.payloads[0]
+
+
+def test_a_button_telegram_refuses_becomes_a_link_in_the_text():
+    bad = _Resp({"ok": False, "error_code": 400, "description": "Bad Request: BUTTON_URL_INVALID"}, 400)
+    bot, session = make_bot([bad, bad, _Resp({"ok": True, "result": {"message_id": 9}})])
+    result = bot.send(42, "<b>RRB  |  Result</b>\n\nTitle", button=BUTTON)
+    assert result.ok and result.message_id == 9
+    assert session.payloads[1]["reply_markup"] and "parse_mode" not in session.payloads[1]   # plain, with button
+    last = session.payloads[2]
+    assert "reply_markup" not in last and last["text"] == f"RRB  |  Result\n\nTitle\n\nOpen notice: {BUTTON.url}"
 
 
 def test_network_errors_never_contain_the_token():
@@ -276,7 +301,7 @@ def test_checkin_job_may_run_late_after_sleep_and_says_so(tmp_path):
     job = runner.scheduler.get_job("heartbeat")
     assert job.misfire_grace_time >= HEARTBEAT_GRACE.total_seconds() >= 6 * 3600
     assert runner.scheduler.get_job("heartbeat-catchup") is None
-    assert "sent late at 9:23 AM" in heartbeat_text(store, SOURCES, _ist(26, 9, 23))
+    assert "\nSent late at 9:23 AM (the app wasn't running at 9:00)\n" in heartbeat_text(store, SOURCES, _ist(26, 9, 23))
     assert "late" not in heartbeat_text(store, SOURCES, _ist(26, 9, 0))
 
 

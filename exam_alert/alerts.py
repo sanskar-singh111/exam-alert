@@ -1,8 +1,9 @@
 """Turn pending notices into Telegram messages and deliver them safely.
 
 Delivery rules:
-- Notices with the same normalised title on the same board are ONE alert
-  listing every region they appeared on. Per-region rows stay in the DB.
+- One notice per message. Notices with the same normalised title on the same
+  board are ONE alert listing every region they appeared on. Per-region rows
+  stay in the DB. The link is an "Open notice" button under the message.
 - A new notice is sent as soon as it is first seen on any region; nothing
   waits for the other regions.
 - When the same notice then shows up on more regions, the message already
@@ -16,6 +17,8 @@ Delivery rules:
   "Update: previous entry <date>".
 - A row is marked "sent" only after Telegram confirms the message that
   contained it. Failed sends stay pending and are retried next time.
+- Each alert message records the LAYOUT it was sent in. Only messages in the
+  current layout are edited, so a change of layout never rewrites old alerts.
 - All of this is per chat: each user gets the notices matching their filters
   (the owner gets everything), with their own messages, edits and late-region
   alerts. Health messages and check-ins go to the owner only. A chat that
@@ -31,12 +34,12 @@ from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta
 from zoneinfo import ZoneInfo
 
-from .boards import BOARDS, DEFAULT_BOARD, board_label, has_regions
+from .boards import BOARDS, DEFAULT_BOARD, board_label, has_regions, stage_label
 from .config import SourceConfig
 from .models import title_date, utc_now
 from .storage import AlertMessage, NoticeStore, OutboxItem, StoredNotice, User
 from .subscriptions import Access
-from .telegram import MESSAGE_LIMIT, Notifier, utf16_len
+from .telegram import MESSAGE_LIMIT, Button, Notifier, utf16_len
 
 log = logging.getLogger(__name__)
 
@@ -46,7 +49,14 @@ MAX_REGION_NAMES = 3
 STALE_HEARTBEAT = timedelta(hours=12)
 EDIT_MIN_GAP = timedelta(minutes=2)    # at most one edit per message in this time
 EDIT_WINDOW = timedelta(hours=3)       # no edits after this long since the message was sent
-REGION_GROWTH_RESERVE = 60             # room left per notice for its region list to grow by edits
+# The layout of alert messages. Raise it whenever their text changes: messages sent in
+# an older layout are then left exactly as they are (never edited into the new one).
+#   1  several notices per message, "Appeared on:" lines (until Dec 2026)
+#   2  one notice per message: "RRB  |  Result", the title, Regions/Found, an "Open notice" button
+LAYOUT = 2
+BUTTON_TEXT = "Open notice"
+HEADER_SEP = "  |  "
+MAX_ERROR_CHARS = 300                  # of a source's last error in a health warning
 
 
 # --- the sources, by board -------------------------------------------------
@@ -149,6 +159,28 @@ def fmt_ist(dt: datetime) -> str:
     return f"{t.day} {t:%b %Y}, {int(t.strftime('%I'))}:{t:%M %p} IST"
 
 
+def fmt_when(dt: datetime) -> str:
+    """Short IST time for people reading on a phone, e.g. '19 Dec, 5:24 PM'."""
+    t = dt.astimezone(IST)
+    return f"{t.day} {t:%b}, {int(t.strftime('%I'))}:{t:%M %p}"
+
+
+def fmt_day(d: date, today: date | None = None) -> str:
+    """'15 Nov', with the year only when it isn't the current one ('15 Nov 2025')."""
+    today = today or datetime.now(IST).date()
+    return f"{d.day} {d:%b}" + (f" {d:%Y}" if d.year != today.year else "")
+
+
+def ordered_regions(g: NoticeGroup, catalog: Catalog, own: list[str] = ()) -> list[str]:
+    """Region labels in reading order: the chat's own /region regions first, then the region
+    the notice was found on (the page the button opens), then the rest alphabetically."""
+    own_first = [s for s in own if s in g.sources]
+    found = [g.first_source] if g.first_source in g.sources and g.first_source not in own_first else []
+    rest = sorted((s for s in g.sources if s not in own_first and s not in found),
+                  key=lambda s: catalog.labels.get(s, s).lower())
+    return [catalog.labels.get(s, s) for s in own_first + found + rest]
+
+
 def format_regions(labels: list[str], total_sources: int) -> str:
     if total_sources > 1 and len(labels) == total_sources:
         return f"All {total_sources} regions"
@@ -157,95 +189,150 @@ def format_regions(labels: list[str], total_sources: int) -> str:
     return f"{shown} +{extra} more" if extra > 0 else shown
 
 
-def format_group(g: NoticeGroup, catalog: Catalog) -> str:
+def alert_header(g: NoticeGroup, catalog: Catalog) -> str:
+    """First line: board and stage, e.g. '<b>RRB  |  Result</b>'."""
+    board = catalog.board_of(g.first_source)
+    name = board_label(board) if board else catalog.labels.get(g.first_source, g.first_source)
+    return f"<b>{html.escape(name)}{HEADER_SEP}{stage_label(g.title)}</b>"
+
+
+def format_alert(g: NoticeGroup, catalog: Catalog, own_regions: list[str] = ()) -> str:
+    """One notice, laid out to be read at a glance on a phone:
+
+        <b>RRB  |  Result</b>
+
+        (06/2024) Selection List (19-12-2026)
+
+        Regions: Mumbai, Patna, Ajmer +18 more
+        Found: 19 Dec, 5:24 PM
+        Update: previous entry 15 Nov
+        Late region: first alerted 18 Dec, 9:40 AM
+
+    The link is not in the text: it is the "Open notice" button (alert_button).
+    `own_regions`: the reader's /region regions (source names), listed first.
+    """
     title = g.title if len(g.title) <= MAX_TITLE_CHARS else g.title[:MAX_TITLE_CHARS - 1] + "…"
-    lines = [f"<b>{html.escape(title)}</b>"]
-    if g.first_alerted:
-        lines.append(f"New region for a notice first alerted {fmt_ist(g.first_alerted)}")
-    if g.category:
-        lines.append(f"Stage: {html.escape(g.category)}")
-    if g.previous_entry:
-        d = g.previous_entry
-        lines.append(f"Update: previous entry {d.day} {d:%b %Y}")
-    lines.append(f'Link: <a href="{html.escape(g.url, quote=True)}">Open notice</a>')
+    facts = []
     board = catalog.board_of(g.first_source)
     if has_regions(board) or board not in BOARDS:
-        region_labels = [catalog.labels.get(s, s) for s in g.sources]
-        total = catalog.region_totals.get(board, 0)
-        lines.append(f"Appeared on: {html.escape(format_regions(region_labels, total))}")
+        labels = ordered_regions(g, catalog, own_regions)
+        regions = format_regions(labels, catalog.region_totals.get(board, 0))
+        facts.append(f"{'Region' if len(labels) == 1 else 'Regions'}: {html.escape(regions)}")
+    facts.append(f"Found: {fmt_when(g.first_seen)}")
+    if g.previous_entry:
+        facts.append(f"Update: previous entry {fmt_day(g.previous_entry, g.first_seen.astimezone(IST).date())}")
+    if g.first_alerted:
+        facts.append(f"Late region: first alerted {fmt_when(g.first_alerted)}")
+    return "\n\n".join([alert_header(g, catalog), html.escape(title), "\n".join(facts)])
+
+
+def alert_button(g: NoticeGroup) -> Button:
+    return Button(BUTTON_TEXT, g.url)
+
+
+# --- health messages and check-ins (owner only) ---------------------------
+
+def _outbox_info(item: OutboxItem) -> dict:
+    return json.loads(item.detail) if item.kind != "heartbeat" and item.detail else {}
+
+
+def _since(info: dict) -> str:
+    return fmt_when(datetime.fromisoformat(info["since"])) if info.get("since") else "unknown"
+
+
+def _error(info: dict, limit: int = MAX_ERROR_CHARS) -> str:
+    error = str(info.get("error") or "unknown")
+    return html.escape(error if len(error) <= limit else error[:limit - 1] + "…")
+
+
+def format_outbox(items: list[OutboxItem], labels: dict[str, str]) -> list[tuple[str, list[OutboxItem]]]:
+    """(text, the items it carries) for outbox items of ONE kind: a check-in each, warnings together.
+
+    Several sources failing (or recovering) at once is one message, not one per source;
+    if that would be too long for Telegram it is split into parts, each carrying its own items.
+    """
+    kind = items[0].kind
+    if kind not in ("source_down", "source_recovered"):
+        return [(item.detail or "", [item]) for item in items]   # heartbeat: pre-formatted
+    names = [html.escape(labels.get(i.source or "", i.source or "")) for i in items]
+    infos = [_outbox_info(i) for i in items]
+    if len(items) == 1:
+        name, info = names[0], infos[0]
+        if kind == "source_down":
+            return [(f"<b>Warning: {name} is failing</b>\n\n"
+                     f"Failed checks: {info.get('failures')} in a row\n"
+                     f"Since: {_since(info)}\n"
+                     f"Last error: {_error(info)}\n\n"
+                     "You'll get one message when it recovers.", items)]
+        return [(f"<b>Recovered: {name} is working again</b>\n\n"
+                 f"It failed {info.get('failures')} checks in a row before this.", items)]
+    if kind == "source_down":
+        head = f"Warning: {len(items)} sources are failing"
+        blocks = [f"<b>{n}</b>\n{i.get('failures')} failed checks since {_since(i)}\nError: {_error(i, 150)}"
+                  for n, i in zip(names, infos)]
+        footer = "You'll get one message when they recover."
+        sep = "\n\n"
     else:
-        lines.append(f"Board: {html.escape(board_label(board))}")
-    lines.append(f"Found: {fmt_ist(g.first_seen)}")
-    return "\n".join(lines)
+        head = f"Recovered: {len(items)} sources are working again"
+        blocks = [f"{n}: after {i.get('failures')} failed checks" for n, i in zip(names, infos)]
+        footer, sep = "", "\n"
+    return [(text, [items[i] for i in idx]) for text, idx in _split(head, blocks, footer, sep)]
 
 
-def format_outbox(item: OutboxItem, labels: dict[str, str]) -> str:
-    name = html.escape(labels.get(item.source or "", item.source or ""))
-    info = json.loads(item.detail) if item.kind != "heartbeat" and item.detail else {}
-    if item.kind == "source_down":
-        since = fmt_ist(datetime.fromisoformat(info["since"])) if info.get("since") else "?"
-        error = html.escape(str(info.get("error", ""))[:300])
-        return (f"Warning: <b>{name} is failing</b>: {info.get('failures')} checks in a row since {since}.\n"
-                f"Last error: {error}\nYou'll get one message when it recovers.")
-    if item.kind == "source_recovered":
-        return f"Recovered: <b>{name} is working again</b> after {info.get('failures')} failed checks."
-    return item.detail or ""   # heartbeat: pre-formatted
+def _split(head: str, blocks: list[str], footer: str, sep: str,
+           limit: int = MESSAGE_LIMIT) -> list[tuple[str, list[int]]]:
+    """'<b>head</b>' + blocks + footer in as few messages under `limit` as possible,
+    with the indexes of the blocks each one holds."""
+    room = limit - utf16_len(head) - utf16_len(footer) - 40    # bold tags, "(part 9/9)", blank lines
+    chunks: list[list[int]] = [[]]
+    size = 0
+    for i, b in enumerate(blocks):
+        n = utf16_len(b) + len(sep)
+        if chunks[-1] and size + n > room:
+            chunks.append([])
+            size = 0
+        chunks[-1].append(i)
+        size += n
+    out = []
+    for i, chunk in enumerate(chunks, 1):
+        part = f" (part {i}/{len(chunks)})" if len(chunks) > 1 else ""
+        out.append((f"<b>{head}{part}</b>\n\n" + sep.join(blocks[j] for j in chunk)
+                    + (f"\n\n{footer}" if footer else ""), chunk))
+    return out
 
 
-# --- packing into messages ------------------------------------------------
-
-@dataclass
-class Block:
-    text: str
-    notice_ids: list[int] = field(default_factory=list)
-    outbox_ids: list[int] = field(default_factory=list)
-    is_notice: bool = False
-    is_late: bool = False     # a new region for a notice alerted earlier
-    group_key: str | None = None
-    reserve: int = 0          # extra room to keep free for later edits of this block
-
+# --- messages ---------------------------------------------------------------
 
 @dataclass
 class Message:
     text: str
-    blocks: list[Block]
-    header: str = ""
+    notice_ids: list[int] = field(default_factory=list)
+    outbox_ids: list[int] = field(default_factory=list)
+    group_key: str | None = None     # set = a notice alert (one notice per message)
+    header: str = ""                 # first line, kept for the record
+    button: Button | None = None
+    is_late: bool = False            # a new region for a notice alerted earlier
 
 
-HEADER_RESERVE = 80   # room for the header line
+def notice_message(g: NoticeGroup, catalog: Catalog, own_regions: list[str] = ()) -> Message:
+    return Message(text=format_alert(g, catalog, own_regions), notice_ids=g.row_ids, group_key=g.key,
+                   header=alert_header(g, catalog), button=alert_button(g), is_late=g.first_alerted is not None)
 
 
-def pack_messages(blocks: list[Block], limit: int = MESSAGE_LIMIT) -> list[Message]:
-    """Fit blocks into as few messages as possible, each under `limit`."""
-    budget = limit - HEADER_RESERVE
-    chunks: list[list[Block]] = []
-    current: list[Block] = []
-    size = 0
-    for b in blocks:
-        n = utf16_len(b.text) + 2 + b.reserve   # + blank line between blocks
-        if current and size + n > budget:
-            chunks.append(current)
-            current, size = [], 0
-        current.append(b)
-        size += n
-    if current:
-        chunks.append(current)
-
-    messages = []
-    for i, chunk in enumerate(chunks, 1):
-        notices = sum(b.is_notice for b in chunk)
-        if notices and all(b.is_late for b in chunk):
-            header = f"<b>{notices} notice{'s' if notices != 1 else ''} on a new region</b>"
-        elif notices:
-            header = f"<b>{notices} new notice{'s' if notices != 1 else ''}</b>"
+def outbox_messages(items: list[OutboxItem], labels: dict[str, str]) -> list[Message]:
+    """Each check-in on its own; warnings of the same kind together. In the order queued."""
+    groups: list[list[OutboxItem]] = []
+    by_kind: dict[str, list[OutboxItem]] = {}
+    for item in items:
+        if item.kind in ("source_down", "source_recovered"):
+            if item.kind not in by_kind:
+                by_kind[item.kind] = []
+                groups.append(by_kind[item.kind])
+            by_kind[item.kind].append(item)
         else:
-            header = "<b>exam-alert</b>"
-        if len(chunks) > 1:
-            header += f" (part {i}/{len(chunks)})"
-        text = header + "\n\n" + "\n\n".join(b.text for b in chunk)
-        assert utf16_len(text) <= limit, "block too large for one message"
-        messages.append(Message(text=text, blocks=chunk, header=header))
-    return messages
+            groups.append([item])
+    return [Message(text=text, outbox_ids=[i.id for i in carried])
+            for group in groups for text, carried in format_outbox(group, labels)]
 
 
 # --- dispatch -------------------------------------------------------------
@@ -314,17 +401,17 @@ def dispatch(store: NoticeStore, notifier: Notifier, sources: list[SourceConfig]
         if not connection_ok:
             break
 
-    # 3. Health / heartbeat messages (owner only), in their own messages so notice messages can be edited.
-    outbox_blocks: list[Block] = []
+    # 3. Health / heartbeat messages (owner only), in their own messages.
+    ready: list[OutboxItem] = []
     for item in store.pending_outbox():
         if item.kind == "heartbeat" and now - item.created_at > STALE_HEARTBEAT:
             store.mark_outbox_sent([item.id], message_id=None)   # too old to be useful
             continue
         if item.wait_for_cycle and not cycle_complete(item.created_at, last_checked, now, max_wait):
             continue
-        outbox_blocks.append(Block(format_outbox(item, labels), outbox_ids=[item.id]))
+        ready.append(item)
     if connection_ok:
-        connection_ok = _send_all(access.owner, pack_messages(outbox_blocks), store, notifier, report, now,
+        connection_ok = _send_all(access.owner, outbox_messages(ready, labels), store, notifier, report, now,
                                   access.owner)
 
     # 4. Update the region list of recent alerts that appeared on more regions.
@@ -374,36 +461,39 @@ def _deliver_to_chat(store: NoticeStore, notifier: Notifier, chat: int, catalog:
 
     groups = group_notices(pending, catalog.order)
     annotate_groups(store, chat, groups, before=now)
-    blocks = [Block(format_group(g, catalog), notice_ids=g.row_ids, is_notice=True,
-                    is_late=g.first_alerted is not None, group_key=g.key, reserve=REGION_GROWTH_RESERVE)
-              for g in groups]
-    if blocks:
+    if groups:
         report.chats += 1
-    return _send_all(chat, pack_messages(blocks), store, notifier, report, now, owner)
+    own = _own_regions(store, chat)
+    return _send_all(chat, [notice_message(g, catalog, own) for g in groups], store, notifier, report, now, owner)
+
+
+def _own_regions(store: NoticeStore, chat: int) -> list[str]:
+    """The regions this chat chose with /region (source names), shown first in its alerts."""
+    user = store.get_user(chat)
+    return list(user.filters.regions) if user else []
 
 
 def _send_all(chat: int, messages: list[Message], store: NoticeStore, notifier: Notifier,
               report: DispatchReport, now: datetime, owner: int) -> bool:
-    """Send messages to one chat; mark each one only after Telegram confirms it.
+    """Send messages to one chat, one at a time; mark each one only after Telegram confirms it.
 
     Returns False if Telegram/the network looks down (the caller sends nothing more).
     A chat that blocked the bot is marked and skipped; the others carry on.
     """
     for msg in messages:
-        result = notifier.send(chat, msg.text)
+        result = notifier.send(chat, msg.text, button=msg.button)
         if result.ok:
-            notice_ids = [i for b in msg.blocks for i in b.notice_ids]
-            if notice_ids and not store.record_alert_message(
-                    chat, result.message_id, msg.header, [b.group_key for b in msg.blocks if b.is_notice],
-                    msg.text, notice_ids, when=now):
+            if msg.notice_ids and not store.record_alert_message(
+                    chat, result.message_id, msg.header, [msg.group_key], msg.text, msg.notice_ids,
+                    when=now, layout=LAYOUT):
                 log.info("Chat %s left (/stop) while its message was being sent; nothing kept", chat)
                 return True
-            outbox_ids = [i for b in msg.blocks for i in b.outbox_ids]
-            if outbox_ids:
-                store.mark_outbox_sent(outbox_ids, message_id=result.message_id)
+            if msg.outbox_ids:
+                store.mark_outbox_sent(msg.outbox_ids, message_id=result.message_id)
             report.messages_sent += 1
-            report.notices_alerted += sum(b.is_notice for b in msg.blocks)
-            log.info("Message %s delivered to chat %s (%d block(s))", result.message_id, chat, len(msg.blocks))
+            report.notices_alerted += bool(msg.notice_ids)
+            log.info("Message %s delivered to chat %s (%s)", result.message_id, chat,
+                     "notice" if msg.notice_ids else "health/check-in")
             continue
         report.failed_messages += 1
         report.errors.append(result.error or "unknown error")
@@ -421,20 +511,24 @@ def _send_all(chat: int, messages: list[Message], store: NoticeStore, notifier: 
     return True
 
 
-def render_alert(store: NoticeStore, msg: AlertMessage, catalog: Catalog) -> str:
-    """The text a sent alert message should have now, with every region seen so far."""
+def render_alert(store: NoticeStore, msg: AlertMessage, catalog: Catalog) -> tuple[str, Button | None]:
+    """The text (and button) a sent alert message should have now, with every region seen so far.
+
+    Only for messages in the current LAYOUT (one notice each); older ones are never edited.
+    """
     found = group_notices(store.rows_for_message(msg.chat_id, msg.message_id, msg.group_keys), catalog.order)
     annotate_groups(store, msg.chat_id, found, before=msg.sent_at)
-    groups = {g.key: g for g in found}
-    blocks = [format_group(groups[k], catalog) for k in msg.group_keys if k in groups]
-    return msg.header + "\n\n" + "\n\n".join(blocks)
+    groups = [g for g in found if g.key in msg.group_keys]
+    if not groups:
+        return msg.last_text, None
+    return format_alert(groups[0], catalog, _own_regions(store, msg.chat_id)), alert_button(groups[0])
 
 
 def _edit_recent_alerts(store: NoticeStore, notifier: Notifier, catalog: Catalog, now: datetime,
                         report: DispatchReport, owner: int) -> None:
-    for msg in store.editable_alert_messages(sent_after=now - EDIT_WINDOW):
-        text = render_alert(store, msg, catalog)
-        if text == msg.last_text:
+    for msg in store.editable_alert_messages(sent_after=now - EDIT_WINDOW, layout=LAYOUT):
+        text, button = render_alert(store, msg, catalog)
+        if text == msg.last_text or button is None:
             continue
         if utf16_len(text) > MESSAGE_LIMIT:
             log.warning("Message %s would be too long after the edit; not editing it again", msg.message_id)
@@ -445,7 +539,7 @@ def _edit_recent_alerts(store: NoticeStore, notifier: Notifier, catalog: Catalog
                 (msg.next_edit_after and now < msg.next_edit_after):
             report.edits_waiting += 1
             continue
-        result = notifier.edit(msg.chat_id, msg.message_id, text)
+        result = notifier.edit(msg.chat_id, msg.message_id, text, button=button)
         if result.ok:
             store.record_edit(msg.chat_id, msg.message_id, ok=True, when=now, text=text)
             report.edits_made += 1

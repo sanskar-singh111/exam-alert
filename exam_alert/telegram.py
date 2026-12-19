@@ -29,6 +29,16 @@ MAX_RETRY_AFTER = 30        # wait at most this long when Telegram says "slow do
 IDLE_RESET_SECONDS = 60
 
 
+@dataclass(frozen=True)
+class Button:
+    """One inline keyboard button under a message that opens a link."""
+    text: str
+    url: str
+
+    def markup(self) -> dict:
+        return {"inline_keyboard": [[{"text": self.text, "url": self.url}]]}
+
+
 @dataclass
 class SendResult:
     ok: bool
@@ -40,9 +50,9 @@ class SendResult:
 
 
 class Notifier(Protocol):
-    def send(self, chat_id: int, text: str) -> SendResult: ...
+    def send(self, chat_id: int, text: str, button: Button | None = None) -> SendResult: ...
 
-    def edit(self, chat_id: int, message_id: int, text: str) -> SendResult: ...
+    def edit(self, chat_id: int, message_id: int, text: str, button: Button | None = None) -> SendResult: ...
 
 
 @dataclass(frozen=True)
@@ -141,37 +151,45 @@ class TelegramNotifier:
 
     # --- sending ---------------------------------------------------------
 
-    def send(self, chat_id: int, text: str) -> SendResult:
-        result = self._send_once(chat_id, text, html_mode=True)
+    def send(self, chat_id: int, text: str, button: Button | None = None) -> SendResult:
+        result = self._send_once(chat_id, text, html_mode=True, button=button)
         if result.retry_after is not None and result.retry_after <= MAX_RETRY_AFTER:
             log.warning("Telegram rate limit hit; waiting %.0fs", result.retry_after)
             self._sleep(result.retry_after)
-            result = self._send_once(chat_id, text, html_mode=True)
+            result = self._send_once(chat_id, text, html_mode=True, button=button)
         if result.permanent and not result.blocked:
             # Usually a formatting problem: try once more as plain text.
             log.warning("Telegram rejected the message (%s); retrying as plain text", result.error)
-            result = self._send_once(chat_id, strip_html(text), html_mode=False)
+            result = self._send_once(chat_id, strip_html(text), html_mode=False, button=button)
+        if result.permanent and not result.blocked and button is not None:
+            # Then the button itself (e.g. a link Telegram won't take): put the link in the text
+            # instead, so the alert still goes out.
+            log.warning("Telegram rejected the message with its button (%s); sending the link as text",
+                        result.error)
+            result = self._send_once(chat_id, strip_html(text) + f"\n\n{button.text}: {button.url}",
+                                     html_mode=False)
         return result
 
-    def edit(self, chat_id: int, message_id: int, text: str) -> SendResult:
+    def edit(self, chat_id: int, message_id: int, text: str, button: Button | None = None) -> SendResult:
         """Replace the text of a message we sent earlier. One attempt, never waits on a rate limit.
 
+        The button is sent again with every edit: an edit without it would remove it.
         Telegram refuses edits to deleted or very old messages (400); those are
         `permanent`. "Message is not modified" counts as success.
         """
         result = self._request("editMessageText", chat_id, text, html_mode=True,
-                               extra={"message_id": message_id})
+                               extra={"message_id": message_id}, button=button)
         if not result.ok and "message is not modified" in (result.error or "").lower():
             return SendResult(ok=True, message_id=message_id)
         if result.ok:
             result.message_id = message_id
         return result
 
-    def _send_once(self, chat_id: int, text: str, html_mode: bool) -> SendResult:
-        return self._request("sendMessage", chat_id, text, html_mode)
+    def _send_once(self, chat_id: int, text: str, html_mode: bool, button: Button | None = None) -> SendResult:
+        return self._request("sendMessage", chat_id, text, html_mode, button=button)
 
     def _request(self, method: str, chat_id: int, text: str, html_mode: bool,
-                 extra: dict | None = None) -> SendResult:
+                 extra: dict | None = None, button: Button | None = None) -> SendResult:
         self._limiter.wait(int(chat_id))
         payload = {
             "chat_id": chat_id,
@@ -179,6 +197,8 @@ class TelegramNotifier:
             "link_preview_options": {"is_disabled": True},
             **(extra or {}),
         }
+        if button is not None:
+            payload["reply_markup"] = button.markup()
         if html_mode:
             payload["parse_mode"] = "HTML"
         try:
@@ -220,15 +240,21 @@ class ConsoleNotifier:
     def __init__(self):
         self._next_id = 1
 
-    def send(self, chat_id: int, text: str) -> SendResult:
-        print("\n" + "-" * 60 + f"\n(to chat {chat_id})\n" + strip_html(text) + "\n" + "-" * 60, flush=True)
+    def send(self, chat_id: int, text: str, button: Button | None = None) -> SendResult:
+        print("\n" + "-" * 60 + f"\n(to chat {chat_id})\n" + console_text(text, button) + "\n" + "-" * 60,
+              flush=True)
         self._next_id += 1
         return SendResult(ok=True, message_id=self._next_id - 1)
 
-    def edit(self, chat_id: int, message_id: int, text: str) -> SendResult:
-        print("\n" + "-" * 60 + f"\n(edit of message {message_id} in chat {chat_id})\n" + strip_html(text)
-              + "\n" + "-" * 60, flush=True)
+    def edit(self, chat_id: int, message_id: int, text: str, button: Button | None = None) -> SendResult:
+        print("\n" + "-" * 60 + f"\n(edit of message {message_id} in chat {chat_id})\n"
+              + console_text(text, button) + "\n" + "-" * 60, flush=True)
         return SendResult(ok=True, message_id=message_id)
+
+
+def console_text(text: str, button: Button | None = None) -> str:
+    """A message as plain text, with its button shown under it as [Open notice] <link>."""
+    return strip_html(text) + (f"\n[{button.text}] {button.url}" if button else "")
 
 
 def strip_html(text: str) -> str:
