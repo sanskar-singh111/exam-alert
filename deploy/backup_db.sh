@@ -2,7 +2,8 @@
 # Daily backup of data/notices.db, run by cron as the app user (see exam-alert.cron).
 # Writes data/backups/notices-YYYY-MM-DD.db.gz (the date in IST) and keeps the newest 7.
 # Also deletes one-off backups made by hand before a deploy (pre-*, e.g. pre-v7-notices-...)
-# once they are more than 7 days old, so no backup outlives the 7 days PRIVACY.md promises.
+# once they are more than 7 days old. Runs nightly, so a backup lasts at most about 8 days,
+# as PRIVACY.md and /privacy say.
 # sqlite3's .backup is safe while the app is running.
 set -euo pipefail
 

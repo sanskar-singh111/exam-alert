@@ -83,7 +83,7 @@ PRIVACY_TEXT = (
     "• <b>Where:</b> a server in a Microsoft Azure data centre in India.\n"
     "• <b>How long:</b> until you send /stop, which deletes it at once. If you block the bot, it is "
     "deleted after 30 days. Server logs (chat ID and command name only) are deleted within about "
-    "a month, backups after 7 days.\n"
+    "a month, backups after about 7 days (up to 8).\n"
     "• Telegram itself also handles your messages, under its own privacy policy.\n\n"
     f"Full text: <a href=\"{PRIVACY_URL}\">PRIVACY.md</a>\nQuestions: {CONTACT}")
 

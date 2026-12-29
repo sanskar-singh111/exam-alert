@@ -43,8 +43,8 @@ owner can log in to it.
   what you typed after it. They are deleted automatically within about a month.
 - **If the owner let you in by name** (`/allow`), your chat ID also stays on the allow
   list until the owner removes it with `/deny`. Ask by email if you want that.
-- **Daily backups** of the database are kept for 7 days, so data you deleted can stay in
-  a backup for up to 7 days.
+- **Daily backups** of the database are kept for about 7 days (deleted by a nightly
+  cleanup, so up to 8 days). Data you deleted can stay in a backup that long.
 
 ## Telegram
 
