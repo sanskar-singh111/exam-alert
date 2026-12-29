@@ -29,6 +29,11 @@ DEFAULT_HEADERS = {
 }
 
 RETRYABLE_STATUS = {429, 500, 502, 503, 504}
+# Azure drops idle outgoing connections after about 4 minutes without telling
+# either side. A site that keeps its end open (UPSC) then hangs until the timeout
+# when the old connection is reused, so a site not visited for this long gets a
+# fresh one.
+IDLE_RESET_SECONDS = 60
 
 
 class FetchError(Exception):
@@ -77,12 +82,14 @@ class Fetcher:
         session: requests.Session | None = None,
         insecure_session: requests.Session | None = None,
         sleep: Callable[[float], None] = time.sleep,
+        clock: Callable[[], float] = time.monotonic,
     ):
         self.timeout = timeout
         self.retries = retries
         self.backoff_base = backoff_base
         self.min_host_gap = min_host_gap
         self._sleep = sleep
+        self._clock = clock
         self.session = session or self._make_session()
         self.insecure_session = insecure_session or self._make_session(insecure=True)
         self._insecure_hosts: set[str] = set()
@@ -100,6 +107,7 @@ class Fetcher:
 
     def get(self, url: str) -> FetchResult:
         """GET a page. Up to `retries` extra attempts with backoff 2s, 4s, 8s..."""
+        self._drop_idle_connections(urlsplit(url).hostname or "")
         last_error: Exception | None = None
         for attempt in range(self.retries + 1):
             try:
@@ -116,11 +124,25 @@ class Fetcher:
 
     # --- internals -------------------------------------------------------
 
+    def _drop_idle_connections(self, host: str) -> None:
+        """Close kept connections if this host was not visited in the last minute.
+
+        Closes those of every host: checks run one at a time and each site is visited
+        every few minutes, so the others are idle too. A connection in use is not affected.
+        """
+        with self._lock:
+            last = self._last_hit.get(host)
+        if last is None or self._clock() - last <= IDLE_RESET_SECONDS:
+            return
+        for session in (self.session, self.insecure_session):
+            for adapter in getattr(session, "adapters", {}).values():
+                adapter.close()
+
     def _wait_for_host(self, host: str) -> None:
         """Keep a small gap between consecutive requests to the same host."""
         with self._lock:
-            now = time.monotonic()
-            wait = self._last_hit.get(host, 0) + self.min_host_gap - now
+            now = self._clock()
+            wait = self._last_hit.get(host, float("-inf")) + self.min_host_gap - now
             self._last_hit[host] = now + max(wait, 0)
         if wait > 0:
             self._sleep(wait)

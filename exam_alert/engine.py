@@ -16,6 +16,15 @@ from .storage import NoticeStore
 log = logging.getLogger(__name__)
 
 FAILURE_ALERT_THRESHOLD = 5   # warn once after this many failed checks in a row
+# Many sources failing now and then (as on 21 Dec 2026, when RRB pages came back blank
+# for 3 hours) never gives one source 5 failures in a row. So also warn once when this
+# many different sources had a failed check within the window; over when it is back to
+# the lower number. On a normal day at most 2 fail in any hour.
+MANY_WINDOW = timedelta(hours=1)
+MANY_FAILING = 6
+MANY_OVER = 2
+MANY_STATE = "many_failing_since"   # bot_state key; empty = not happening
+MANY_SOURCE = "*"                   # stands for "several sources" in the outbox
 
 
 @dataclass
@@ -88,6 +97,28 @@ def _track_health(store: NoticeStore, src: SourceConfig, ok: bool, error: str | 
         else:
             store.enqueue("source_recovered", src.name, json.dumps({"failures": change.failures_before}))
             log.info("%s recovered after %d failures; message queued", src.name, change.failures_before)
+    track_many_failing(store)
+
+
+def track_many_failing(store: NoticeStore, now: datetime | None = None) -> None:
+    """Queue ONE warning when many sources fail within an hour, and ONE message when that is over."""
+    now = now or utc_now()
+    failing, checked, error = store.failures_since(now - MANY_WINDOW)
+    since = store.get_state(MANY_STATE)
+    if not since and len(failing) >= MANY_FAILING:
+        store.set_state(MANY_STATE, now.isoformat())
+        store.enqueue("many_failing", MANY_SOURCE, json.dumps(
+            {"failing": failing, "checked": checked, "error": error}), wait_for_cycle=False, when=now)
+        log.warning("%d of %d sources failed in the last hour; warning queued", len(failing), checked)
+    elif since and len(failing) <= MANY_OVER:
+        store.set_state(MANY_STATE, "")
+        if store.cancel_unsent("many_failing", MANY_SOURCE):
+            log.info("Sources recovered before the warning went out; neither will be sent")
+        else:
+            checks, failed = store.checks_between(datetime.fromisoformat(since) - MANY_WINDOW)
+            store.enqueue("many_recovered", MANY_SOURCE, json.dumps(
+                {"checks": checks, "failed": failed, "still": store.failing_sources()}), wait_for_cycle=False, when=now)
+            log.info("Most sources are working again; message queued")
 
 
 def run_once(sources: list[SourceConfig], store: NoticeStore, fetcher: Fetcher,

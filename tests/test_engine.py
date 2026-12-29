@@ -8,7 +8,7 @@ import requests
 
 from exam_alert.config import ConfigError, load_sources
 from exam_alert.engine import run_once
-from exam_alert.fetcher import FetchError, Fetcher
+from exam_alert.fetcher import IDLE_RESET_SECONDS, FetchError, Fetcher
 from exam_alert.models import utc_now
 from exam_alert.storage import NoticeStore
 
@@ -174,3 +174,26 @@ def test_bad_ssl_falls_back_with_warning(caplog):
     # The host is remembered, so the next request goes straight to the fallback.
     f.get("https://a.gov.in/other")
     assert secure.calls == 1 and insecure.calls == 2
+
+
+class _Adapter:
+    closed = 0
+
+    def close(self):
+        self.closed += 1
+
+
+def test_a_site_not_visited_for_a_minute_gets_a_fresh_connection():
+    """A kept connection that Azure dropped would hang until the timeout, then be retried."""
+    now = [1000.0]
+    session = _Session([_Resp(200), _Resp(200), requests.exceptions.ReadTimeout("t"), _Resp(200)])
+    session.adapters = {"https://": _Adapter()}
+    f = Fetcher(session=session, insecure_session=_Session([]), sleep=lambda s: None, min_host_gap=0,
+                clock=lambda: now[0])
+    f.get("https://a.gov.in/")
+    now[0] += 30
+    f.get("https://a.gov.in/")
+    assert session.adapters["https://"].closed == 0      # just visited: reused
+    now[0] += IDLE_RESET_SECONDS + 1
+    f.get("https://a.gov.in/")
+    assert session.adapters["https://"].closed == 1      # idle: closed once, not again for the retry

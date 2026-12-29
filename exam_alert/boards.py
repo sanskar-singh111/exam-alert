@@ -183,17 +183,24 @@ _UPSC_STAGE_WORDS = (
     ("post", ("answer key", "result", "marks", "reserve list", "merit", "cut-off", "cut off", "cutoff",
               "recommended")),
     ("exam", ("admit card", "summon", "interview", "time table", "timetable", "personality test",
-              "schedule")),
+              "schedule", "rectt test", "recruitment test")),
     ("pre", ("examination notification", "notification", "advertisement", "addendum", "corrigendum",
              "vacancy", "vacancies")),
 )
 
 
 def upsc_category(title: str) -> str | None:
-    text = re.sub(r"\s+", " ", (title or "").lower())
-    for stage, words in _UPSC_STAGE_WORDS:
-        if any(w in text for w in words):
-            return UPSC_CATEGORIES[stage]
+    """Stage of a UPSC notice, or None if the title doesn't say.
+
+    The words before the colon decide ('Rectt Test : 100 Posts of Examiner of Trade Marks'
+    is a test, not marks). Only if they say nothing is the rest of the title read.
+    """
+    whole = re.sub(r"\s+", " ", title or "")
+    for text in (notice_kind(title), whole):
+        text = text.lower().replace("trade marks", "")
+        for stage, words in _UPSC_STAGE_WORDS:
+            if any(w in text for w in words):
+                return UPSC_CATEGORIES[stage]
     return None
 
 

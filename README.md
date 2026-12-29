@@ -207,12 +207,14 @@ python -m exam_alert --console         :: print alerts here instead of sending t
   second in total (Telegram allows about 1 and 30). Connections to Telegram idle
   for over a minute are closed and reopened: Azure silently drops idle outgoing
   connections after about 4 minutes, which made the first send after a quiet
-  spell hang for 15 seconds.
+  spell hang for 15 seconds. The site checks do the same.
 - **Health.** If a source fails 5 checks in a row you get **one** warning (how
   many failed checks, since when, the last error), and
   **one** "working again" message when it recovers, not a message every cycle.
   A page that suddenly shows no notices at all counts as a failed check too, so a
   change in the site's layout is reported instead of silently stopping alerts.
+  If 6 or more sources fail within an hour, even if each fails only now and then,
+  you get **one** warning about that too, and one message when it is over.
 - **Daily check-in** at 9:00 AM IST, in short sections (Last 24 hours, Sources,
   Users): checks run, failures, and notices found and alerted in the last 24 hours,
   so you know it's still alive. If the app isn't running

@@ -133,6 +133,17 @@ def test_upsc_stage_is_read_from_the_title():
     assert upsc_category("Common mistakes done while filling OMR Sheet") is None
 
 
+def test_upsc_stage_comes_from_the_words_before_the_colon():
+    # Real titles: the post's name ('Trade Marks') says nothing about the stage.
+    assert upsc_category("Rectt Test : 100 Posts of Examiner of Trade Marks & Geographical Indications").startswith("Exam")
+    assert upsc_category("Addendum: 100 Posts of Examiner of Trade Marks & Geographical Indications").startswith("Pre-exam")
+    assert upsc_category("Rectt Test : 03 Posts of Law Officer, Government of NCT of Delhi").startswith("Exam")
+    assert upsc_category("Marks of Recommended Candidates: Civil Services Examination, 2026").startswith("Post-exam")
+    # Nothing before the colon says it: the rest is read, but 'Trade Marks' never counts as marks.
+    assert upsc_category("Examiner of Trade Marks: Interview Schedule").startswith("Exam")
+    assert upsc_category("Notices: 100 Posts of Examiner of Trade Marks") is None
+
+
 def test_group_keys_stay_as_before_for_rrb_and_never_mix_boards():
     assert group_key(RRB_TITLE) == "(06/2024) exam results (21-12-2026)"       # same as stored history
     assert group_key("Final Result", "upsc") == "upsc|final result"

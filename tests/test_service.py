@@ -9,7 +9,7 @@ import requests
 
 from exam_alert.alerts import dispatch
 from exam_alert.config import SourceConfig
-from exam_alert.engine import FAILURE_ALERT_THRESHOLD, check_source
+from exam_alert.engine import FAILURE_ALERT_THRESHOLD, MANY_FAILING, check_source, track_many_failing
 from exam_alert.fetcher import FetchError
 from exam_alert.lock import SingleInstance
 from exam_alert.logging_setup import redact_secret, setup_logging
@@ -65,6 +65,46 @@ def test_recovering_before_the_warning_is_sent_sends_nothing(tmp_path, one_sourc
         check_source(one_source, store, fetcher)
     fetcher.pages[one_source.url] = PAGE
     check_source(one_source, store, fetcher)
+    assert store.pending_outbox() == []
+
+
+def _round(store, start, failing):
+    """One check of every source, a second apart; `failing` of them come back blank."""
+    for i, s in enumerate(SOURCES):
+        when = start + timedelta(seconds=i)
+        store.record_check(s.name, ok=i not in failing, error="EmptyPage: <none>" if i in failing else None, when=when)
+        track_many_failing(store, when)
+
+
+def test_many_sources_failing_now_and_then_give_one_warning_and_one_recovery(tmp_path):
+    """As on 21 Dec 2026: blank pages for hours, but never 5 in a row on one source."""
+    store = NoticeStore(tmp_path / "n.db", owner_chat_id=OWNER)
+    notifier = FakeNotifier()
+    start = utc_now() - timedelta(hours=5)
+
+    def rounds(first, count, failing_at):
+        for n in range(first, first + count):
+            _round(store, start + timedelta(minutes=15 * n), failing_at(n))
+            dispatch(store, notifier, SOURCES, Access(owner=OWNER))
+
+    rounds(0, 4, lambda n: {n % 2})                                        # a normal hour: 2 sources
+    assert notifier.sent == []
+    rounds(4, 8, lambda n: {i for i in range(len(SOURCES)) if i % 3 == n % 3})   # two hours of it
+    assert len(notifier.sent) == 1
+    assert notifier.sent[0].startswith("<b>Warning: many sources are failing</b>\n\nFailed in the last hour: 6 of ")
+    assert "EmptyPage: &lt;none&gt;" in notifier.sent[0]
+    rounds(12, 7, lambda n: set())
+    assert len(notifier.sent) == 2
+    assert notifier.sent[1].startswith("<b>Recovered: all sources") and "Still" not in notifier.sent[1]
+    assert "Failed checks during this time: " in notifier.sent[1]
+
+
+def test_many_failing_that_ends_before_the_warning_is_sent_sends_nothing(tmp_path):
+    store = NoticeStore(tmp_path / "n.db", owner_chat_id=OWNER)
+    start = utc_now() - timedelta(hours=3)
+    _round(store, start, set(range(MANY_FAILING)))
+    assert [i.kind for i in store.pending_outbox()] == ["many_failing"]
+    _round(store, start + timedelta(minutes=90), set())
     assert store.pending_outbox() == []
 
 

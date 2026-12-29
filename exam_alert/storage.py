@@ -79,7 +79,7 @@ CREATE INDEX IF NOT EXISTS idx_checks_time ON checks(checked_at);
 
 CREATE TABLE IF NOT EXISTS outbox (            -- health/heartbeat messages for the owner
     id          INTEGER PRIMARY KEY AUTOINCREMENT,
-    kind        TEXT NOT NULL,   -- source_down | source_recovered | heartbeat
+    kind        TEXT NOT NULL,   -- source_down | source_recovered | many_failing | many_recovered | heartbeat
     source      TEXT,
     detail      TEXT,
     created_at  TEXT NOT NULL,
@@ -675,6 +675,15 @@ class NoticeStore:
     def failing_sources(self) -> list[str]:
         return [r[0] for r in self.conn.execute(
             "SELECT name FROM sources WHERE consecutive_failures > 0 ORDER BY name")]
+
+    def failures_since(self, since: datetime) -> tuple[list[str], int, str | None]:
+        """(sources with a failed check since then, in order of failing; sources checked; last error)."""
+        s = _utc_iso(since)
+        failed = self.conn.execute("SELECT source, error FROM checks WHERE checked_at >= ? AND ok = 0 "
+                                   "ORDER BY checked_at, id", (s,)).fetchall()
+        checked = self.conn.execute("SELECT COUNT(DISTINCT source) FROM checks WHERE checked_at >= ?",
+                                    (s,)).fetchone()[0]
+        return list(dict.fromkeys(r["source"] for r in failed)), checked, failed[-1]["error"] if failed else None
 
     # --- outbox (health + heartbeat messages, owner only) ----------------
 

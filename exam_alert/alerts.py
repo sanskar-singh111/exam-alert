@@ -252,6 +252,8 @@ def format_outbox(items: list[OutboxItem], labels: dict[str, str]) -> list[tuple
     if that would be too long for Telegram it is split into parts, each carrying its own items.
     """
     kind = items[0].kind
+    if kind in ("many_failing", "many_recovered"):
+        return [(_format_many(item, labels), [item]) for item in items]
     if kind not in ("source_down", "source_recovered"):
         return [(item.detail or "", [item]) for item in items]   # heartbeat: pre-formatted
     names = [html.escape(labels.get(i.source or "", i.source or "")) for i in items]
@@ -277,6 +279,24 @@ def format_outbox(items: list[OutboxItem], labels: dict[str, str]) -> list[tuple
         blocks = [f"{n}: after {i.get('failures')} failed checks" for n, i in zip(names, infos)]
         footer, sep = "", "\n"
     return [(text, [items[i] for i in idx]) for text, idx in _split(head, blocks, footer, sep)]
+
+
+def _format_many(item: OutboxItem, labels: dict[str, str]) -> str:
+    """Many sources failing within an hour (each only now and then), or that being over."""
+    info = _outbox_info(item)
+
+    def names(key: str) -> str:
+        return html.escape(", ".join(labels.get(s, s) for s in info.get(key, [])))
+    if item.kind == "many_failing":
+        return ("<b>Warning: many sources are failing</b>\n\n"
+                f"Failed in the last hour: {len(info['failing'])} of {info['checked']} sources\n"
+                f"Which: {names('failing')}\n"
+                f"Last error: {_error(info)}\n\n"
+                "Alerts may come late. You'll get one message when this is over.")
+    still = f"\nStill failing: {names('still')}" if info.get("still") else ""
+    return ("<b>Recovered: most sources are working again</b>\n\n" if still
+            else "<b>Recovered: all sources are working again</b>\n\n") + (
+        f"Failed checks during this time: {info['failed']} of {info['checks']}{still}")
 
 
 def _split(head: str, blocks: list[str], footer: str, sep: str,
