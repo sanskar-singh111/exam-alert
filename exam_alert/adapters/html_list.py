@@ -46,7 +46,7 @@ class HtmlListAdapter(Adapter):
     """
 
     def fetch(self) -> list[Notice]:
-        result = self.fetcher.get(self.config.url)
+        result = self.fetcher.get(self.config.url, verify=self.config.verify_ssl)
         return self.parse(result.content, base_url=result.url, encoding=result.encoding)
 
     def parse(self, content: bytes | str, base_url: str, encoding: str | None = None) -> list[Notice]:

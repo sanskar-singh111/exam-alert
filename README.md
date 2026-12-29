@@ -768,6 +768,12 @@ page without alerting anyone, and people get a new board only after choosing it.
 date, `exclude` for notices to record without an alert): see the top of
 `exam_alert/adapters/html_list.py`.
 
+Certificates are always checked. A failed SSL handshake is retried like any other
+connection problem, with the check still on, and then counts as a failed check. Only if a
+site's certificate is really broken, set `verify_ssl: false` on that one source: it is then
+read without the check (someone on the way could change the page), and every check logs a
+warning. No source needs this today.
+
 Open the page in a browser, right-click a notice, choose **Inspect**, and pick a
 selector that matches every notice row. If a site can't be handled by a
 selector, write a custom adapter (see `exam_alert/adapters/__init__.py`).

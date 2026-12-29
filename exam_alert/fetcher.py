@@ -1,4 +1,5 @@
-"""Polite HTTP fetching with retries, backoff and Indian-gov-site SSL quirks."""
+"""Polite HTTP fetching with retries and backoff. Certificates are always checked, except for
+a source marked `verify_ssl: false` in sources.yaml."""
 
 from __future__ import annotations
 
@@ -52,11 +53,8 @@ class FetchResult:
     status: int
 
 
-class _InsecureLegacyAdapter(HTTPAdapter):
-    """Fallback for broken gov SSL: no cert/hostname checks, old ciphers allowed.
-
-    Only used after a normal, verified request has failed with an SSL error.
-    """
+class _UnverifiedAdapter(HTTPAdapter):
+    """For sources marked `verify_ssl: false`: no cert/hostname checks, old ciphers allowed."""
 
     def init_poolmanager(self, connections, maxsize, block=False, **pool_kwargs):
         ctx = ssl.create_default_context()
@@ -80,7 +78,7 @@ class Fetcher:
         backoff_base: float = 2.0,
         min_host_gap: float = 2.0,
         session: requests.Session | None = None,
-        insecure_session: requests.Session | None = None,
+        unverified_session: requests.Session | None = None,
         sleep: Callable[[float], None] = time.sleep,
         clock: Callable[[], float] = time.monotonic,
     ):
@@ -91,27 +89,35 @@ class Fetcher:
         self._sleep = sleep
         self._clock = clock
         self.session = session or self._make_session()
-        self.insecure_session = insecure_session or self._make_session(insecure=True)
-        self._insecure_hosts: set[str] = set()
+        # Separate, so its connections are never used for a source that is verified.
+        self.unverified_session = unverified_session or self._make_session(verify=False)
         self._last_hit: dict[str, float] = {}
         self._lock = threading.Lock()
 
     @staticmethod
-    def _make_session(insecure: bool = False) -> requests.Session:
+    def _make_session(verify: bool = True) -> requests.Session:
         s = requests.Session()
         s.headers.update(DEFAULT_HEADERS)
-        if insecure:
-            s.mount("https://", _InsecureLegacyAdapter())
+        if not verify:
+            s.mount("https://", _UnverifiedAdapter())
             s.verify = False
         return s
 
-    def get(self, url: str) -> FetchResult:
-        """GET a page. Up to `retries` extra attempts with backoff 2s, 4s, 8s..."""
+    def get(self, url: str, verify: bool = True) -> FetchResult:
+        """GET a page. Up to `retries` extra attempts with backoff 2s, 4s, 8s...
+
+        An SSL error is retried like any connection error, with the certificate still
+        checked; if it goes on, the fetch fails. `verify=False` is only for a source
+        marked `verify_ssl: false`.
+        """
+        if not verify:
+            log.warning("Reading %s WITHOUT checking its certificate (verify_ssl: false in sources.yaml); "
+                        "the page could have been tampered with.", url)
         self._drop_idle_connections(urlsplit(url).hostname or "")
         last_error: Exception | None = None
         for attempt in range(self.retries + 1):
             try:
-                return self._get_once(url)
+                return self._get_once(url, verify)
             except _RetryableError as exc:
                 last_error = exc
                 if attempt == self.retries:
@@ -134,7 +140,7 @@ class Fetcher:
             last = self._last_hit.get(host)
         if last is None or self._clock() - last <= IDLE_RESET_SECONDS:
             return
-        for session in (self.session, self.insecure_session):
+        for session in (self.session, self.unverified_session):
             for adapter in getattr(session, "adapters", {}).values():
                 adapter.close()
 
@@ -147,24 +153,12 @@ class Fetcher:
         if wait > 0:
             self._sleep(wait)
 
-    def _get_once(self, url: str) -> FetchResult:
+    def _get_once(self, url: str, verify: bool) -> FetchResult:
         host = urlsplit(url).hostname or ""
         self._wait_for_host(host)
         try:
-            if host in self._insecure_hosts:
-                resp = self._insecure_get(url)
-            else:
-                try:
-                    resp = self.session.get(url, timeout=self.timeout)
-                except requests.exceptions.SSLError as exc:
-                    log.warning("SSL problem on %s (%s). Retrying WITHOUT certificate "
-                                "verification; data from this host is not authenticated.",
-                                host, _short(exc))
-                    self._insecure_hosts.add(host)
-                    resp = self._insecure_get(url)
-        except requests.exceptions.SSLError as exc:
-            raise FetchError(f"SSL failed even without verification: {_short(exc)}") from exc
-        except (requests.exceptions.ConnectionError, requests.exceptions.Timeout) as exc:
+            resp = self.session.get(url, timeout=self.timeout) if verify else self._unverified_get(url)
+        except (requests.exceptions.ConnectionError, requests.exceptions.Timeout) as exc:   # SSL errors too
             raise _RetryableError(f"{type(exc).__name__}: {_short(exc)}") from exc
         except requests.exceptions.RequestException as exc:
             raise FetchError(f"{type(exc).__name__}: {_short(exc)}") from exc
@@ -180,10 +174,10 @@ class Fetcher:
         return FetchResult(content=resp.content, encoding=header_charset,
                            url=resp.url, status=resp.status_code)
 
-    def _insecure_get(self, url: str) -> requests.Response:
+    def _unverified_get(self, url: str) -> requests.Response:
         with warnings.catch_warnings():
             warnings.simplefilter("ignore", urllib3.exceptions.InsecureRequestWarning)
-            return self.insecure_session.get(url, timeout=self.timeout, verify=False)
+            return self.unverified_session.get(url, timeout=self.timeout, verify=False)
 
 
 def _short(exc: Exception, limit: int = 160) -> str:

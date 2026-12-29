@@ -49,7 +49,7 @@ def embedded_data(page: str) -> str:
 @register("upsc_whats_new")
 class UpscWhatsNewAdapter(Adapter):
     def fetch(self) -> list[Notice]:
-        result = self.fetcher.get(self.config.url)
+        result = self.fetcher.get(self.config.url, verify=self.config.verify_ssl)
         return self.parse(result.content, base_url=result.url)
 
     def parse(self, content: bytes | str, base_url: str) -> list[Notice]:

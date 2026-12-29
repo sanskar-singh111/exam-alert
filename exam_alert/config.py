@@ -31,6 +31,7 @@ class SourceConfig:
     enabled: bool = True
     label: str = ""   # short name shown in alerts, e.g. "Chandigarh" (defaults to name)
     board: str = DEFAULT_BOARD   # exam board, a key of boards.BOARDS ("rrb", "upsc")
+    verify_ssl: bool = True      # False: read it without checking its certificate (last resort)
     # Optional {container CSS selector: category name}; a notice inside a
     # matching container gets that category (e.g. which tab it was under).
     categories: dict[str, str] = field(default_factory=dict)
@@ -39,7 +40,7 @@ class SourceConfig:
 
 
 _KNOWN_KEYS = {"name", "url", "selector", "check_interval_minutes", "adapter", "enabled",
-               "label", "categories", "board"}
+               "label", "categories", "board", "verify_ssl"}
 
 
 def load_sources(path: Path) -> list[SourceConfig]:
@@ -57,6 +58,8 @@ def load_sources(path: Path) -> list[SourceConfig]:
         raise ConfigError(f"invalid YAML in {path}: {exc}") from exc
 
     defaults = raw.get("defaults") or {}
+    if "verify_ssl" in defaults:
+        raise ConfigError(f"{path}: verify_ssl can't be in 'defaults'; set it on the one source that needs it")
     entries = raw.get("sources")
     if not isinstance(entries, list) or not entries:
         raise ConfigError(f"{path}: 'sources' must be a non-empty list")
@@ -96,6 +99,10 @@ def load_sources(path: Path) -> list[SourceConfig]:
         if board not in BOARDS:
             raise ConfigError(f"{name}: unknown board {board!r} (known: {', '.join(BOARDS)})")
 
+        verify_ssl = merged.get("verify_ssl", True)
+        if not isinstance(verify_ssl, bool):
+            raise ConfigError(f"{name}: verify_ssl must be true or false")
+
         src = SourceConfig(
             name=name,
             url=url,
@@ -105,6 +112,7 @@ def load_sources(path: Path) -> list[SourceConfig]:
             enabled=bool(merged.get("enabled", True)),
             label=str(merged.get("label") or name).strip(),
             board=board,
+            verify_ssl=verify_ssl,
             categories={str(k): str(v) for k, v in categories.items()},
             options={k: v for k, v in merged.items() if k not in _KNOWN_KEYS},
         )

@@ -18,9 +18,11 @@ class FakeFetcher:
         self.pages = pages
         self.encoding = encoding
         self.calls: list[str] = []
+        self.verified: list[bool] = []
 
-    def get(self, url: str) -> FetchResult:
+    def get(self, url: str, verify: bool = True) -> FetchResult:
         self.calls.append(url)
+        self.verified.append(verify)
         page = self.pages[url]
         if isinstance(page, Exception):
             raise page

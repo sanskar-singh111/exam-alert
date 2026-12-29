@@ -142,7 +142,7 @@ class _Session:
 def test_fetcher_retries_with_exponential_backoff():
     sleeps = []
     session = _Session([requests.exceptions.ConnectTimeout("t"), _Resp(503), _Resp(200)])
-    f = Fetcher(session=session, insecure_session=_Session([]), sleep=sleeps.append, min_host_gap=0)
+    f = Fetcher(session=session, unverified_session=_Session([]), sleep=sleeps.append, min_host_gap=0)
     assert f.get("https://a.gov.in/").status == 200
     assert session.calls == 3
     assert [s for s in sleeps if s > 0] == [2.0, 4.0]
@@ -151,7 +151,7 @@ def test_fetcher_retries_with_exponential_backoff():
 def test_fetcher_gives_up_after_three_retries():
     sleeps = []
     session = _Session([_Resp(503)] * 4)
-    f = Fetcher(session=session, insecure_session=_Session([]), sleep=sleeps.append, min_host_gap=0)
+    f = Fetcher(session=session, unverified_session=_Session([]), sleep=sleeps.append, min_host_gap=0)
     with pytest.raises(FetchError, match="after 4 attempts"):
         f.get("https://a.gov.in/")
     assert [s for s in sleeps if s > 0] == [2.0, 4.0, 8.0]
@@ -159,21 +159,10 @@ def test_fetcher_gives_up_after_three_retries():
 
 def test_fetcher_does_not_retry_404():
     session = _Session([_Resp(404)])
-    f = Fetcher(session=session, insecure_session=_Session([]), sleep=lambda s: None, min_host_gap=0)
+    f = Fetcher(session=session, unverified_session=_Session([]), sleep=lambda s: None, min_host_gap=0)
     with pytest.raises(FetchError, match="HTTP 404"):
         f.get("https://a.gov.in/")
     assert session.calls == 1
-
-
-def test_bad_ssl_falls_back_with_warning(caplog):
-    secure = _Session([requests.exceptions.SSLError("certificate has expired")])
-    insecure = _Session([_Resp(200), _Resp(200)])
-    f = Fetcher(session=secure, insecure_session=insecure, sleep=lambda s: None, min_host_gap=0)
-    assert f.get("https://a.gov.in/").status == 200
-    assert "SSL problem on a.gov.in" in caplog.text
-    # The host is remembered, so the next request goes straight to the fallback.
-    f.get("https://a.gov.in/other")
-    assert secure.calls == 1 and insecure.calls == 2
 
 
 class _Adapter:
@@ -188,7 +177,7 @@ def test_a_site_not_visited_for_a_minute_gets_a_fresh_connection():
     now = [1000.0]
     session = _Session([_Resp(200), _Resp(200), requests.exceptions.ReadTimeout("t"), _Resp(200)])
     session.adapters = {"https://": _Adapter()}
-    f = Fetcher(session=session, insecure_session=_Session([]), sleep=lambda s: None, min_host_gap=0,
+    f = Fetcher(session=session, unverified_session=_Session([]), sleep=lambda s: None, min_host_gap=0,
                 clock=lambda: now[0])
     f.get("https://a.gov.in/")
     now[0] += 30

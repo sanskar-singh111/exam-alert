@@ -12,6 +12,10 @@
 #   title_selectors, date_selector, date_heading, date_format, max_age_days, match_selector, exclude
 #             optional extras of html_list; see exam_alert/adapters/html_list.py.
 #   enabled   optional, set to false to pause a source.
+#   verify_ssl optional, default true. false reads this one source without checking its
+#             certificate (every check logs a warning). Only for a site whose certificate is
+#             really broken: anyone on the way could then change the page. None needs it
+#             (all 26 were read from the VM with the check on, 2026-12-29).
 #   check_interval_minutes is never allowed below 5.
 #
 # RRB regional sites: the old standalone domains (rrbcdg.gov.in, rrbmumbai.gov.in, ...)
