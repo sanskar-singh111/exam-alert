@@ -114,7 +114,7 @@ def test_config_errors_are_clear(tmp_path):
 def test_repo_sources_yaml_is_valid():
     from exam_alert import PROJECT_ROOT
     sources = load_sources(PROJECT_ROOT / "sources.yaml")
-    assert len(sources) == 22                      # 21 RRB regions + UPSC
+    assert len(sources) == 26                      # 21 RRB regions, UPSC, IBPS (2 pages), RBI (2 pages)
     assert sum(s.board == "rrb" for s in sources) == 21
     assert all(s.check_interval_minutes >= 5 for s in sources)
 

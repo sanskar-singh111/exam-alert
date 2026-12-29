@@ -22,8 +22,8 @@ from datetime import datetime
 from typing import Callable
 
 from .alerts import IST, fmt_when
-from .boards import (BOARDS, GROUPS, board_label, exam_board, exam_label, has_regions, parse_board,
-                     parse_exams)
+from .boards import (BOARDS, GROUPS, board_label, exam_board, exam_label, has_regions, includes_board,
+                     parse_board, parse_exams)
 from .config import SourceConfig
 from .models import utc_now
 from .status import code_version, disk_free, fmt_duration, fmt_size, latest_backup, machine_uptime
@@ -64,9 +64,9 @@ CONTACT = "isanskarsingh06@gmail.com"
 
 # Short lines throughout (about 45 characters at most), so they read well on a phone.
 UNOFFICIAL = ("<i>Unofficial bot, not affiliated with\n"
-              "RRB, UPSC, Indian Railways or any\n"
-              "government body. Always confirm on the\n"
-              "official website.</i>")
+              "RRB, UPSC, IBPS, RBI, Indian Railways\n"
+              "or any government body. Always confirm\n"
+              "on the official website.</i>")
 
 TOO_FAST = (f"You're sending commands very fast. Please wait a minute and try again "
             f"(the limit is {RATE_LIMIT} a minute).")
@@ -89,10 +89,10 @@ PRIVACY_TEXT = (
 
 TERMS_TEXT = (
     "<b>Terms</b>\n"
-    "• <b>Unofficial and free:</b> not affiliated with RRB, UPSC, Indian Railways or any government body. "
-    "Always confirm on the official website.\n"
-    "• <b>No guarantee:</b> notices can arrive late, be missed or be wrong. The bot reads the RRB and "
-    "UPSC websites, which change and go down, and the server can fail. Don't rely on it alone for "
+    "• <b>Unofficial and free:</b> not affiliated with RRB, UPSC, IBPS, RBI, Indian Railways or any "
+    "government body. Always confirm on the official website.\n"
+    "• <b>No guarantee:</b> notices can arrive late, be missed or be wrong. The bot reads the RRB, UPSC, "
+    "IBPS and RBI websites, which change and go down, and the server can fail. Don't rely on it alone for "
     "deadlines.\n"
     "• <b>No liability</b> for missed, late or wrong notices, or anything that follows from them.\n"
     f"• <b>Fair use:</b> at most {RATE_LIMIT} commands a minute. Chats that abuse the bot may be "
@@ -107,14 +107,16 @@ def cap_alert_text(count: int, max_users: int) -> str:
 
 WELCOME_ALLOWED = ("<b>You're in!</b>\n"
                    "You can use this bot now. It sends\n"
-                   "<b>RRB and UPSC exam notices</b> as soon\n"
-                   "as they are out.\n\n"
+                   "<b>RRB, UPSC, IBPS and RBI exam notices</b>\n"
+                   "as soon as they are out.\n\n"
                    "<b>Choose what you want</b>\n"
                    "/all - every RRB notice\n"
                    "/exam upsc - every UPSC notice\n"
                    "/exam defence - only CDS and NDA\n"
+                   "/exam bank - every IBPS and RBI notice\n"
                    "/follow 06/2024 - one RRB exam (CEN)\n"
                    "/follow cds - one UPSC exam\n"
+                   "/follow ibps po - one bank exam\n"
                    "/region Mumbai - one RRB region\n\n"
                    "/help - all commands\n\n" + UNOFFICIAL)
 
@@ -125,6 +127,12 @@ def access_request_text(chat_id: int) -> str:
 REGION_ALIASES = {"bangalore": "bengaluru", "trivandrum": "thiruvananthapuram", "allahabad": "prayagraj",
                   "bombay": "mumbai", "calcutta": "kolkata", "madras": "chennai", "hyderabad": "secunderabad",
                   "jammu-srinagar": "jammu", "srinagar": "jammu"}
+
+# "ibps rrb" is one exam (Regional Rural Banks), not the two boards IBPS and RRB.
+_IBPS_RRB = re.compile(r"\bibps[\s/_-]+rrbs?\b", re.IGNORECASE)
+RRB_MEANINGS = ("“RRB” can mean two things:\n"
+                "• <b>Railway RRB</b>: /exam rrb for every notice, or /follow 06/2024 for one exam (CEN)\n"
+                "• <b>IBPS RRB</b> (Regional Rural Banks): /follow ibps rrb")
 
 _CEN_TOKEN = re.compile(r"(?:CEN\s*(?:NO\.?)?\s*)?(?:RPF\s*)?\d{1,2}\s*[/\-.]\s*\d{4}", re.IGNORECASE)
 
@@ -268,10 +276,17 @@ class CommandHandler:
         parts = []
         if "rrb" in self.board_keys:
             parts.append("an RRB exam by its CEN: /follow 06/2024 (RPF: /follow RPF 01/2024)")
-        if any(b != "rrb" for b in self.board_keys):
+        if "upsc" in self.board_keys:
             parts.append("a UPSC exam by name: /follow cds, /follow cse 2027 "
                          "(cse, cds, nda, capf, ifos, ese, cms, ies/iss, geo)")
+        if self._bank:
+            parts.append("a bank exam by name: /follow ibps po, /follow rbi grade b "
+                         "(ibps po, clerk, so, ibps rrb; rbi grade b, assistant)")
         return "Follow " + ", or ".join(parts) + "."
+
+    @property
+    def _bank(self) -> bool:
+        return "ibps" in self.board_keys and "rbi" in self.board_keys
 
     def _parse_follows(self, args: str) -> tuple[list[str], list[str], str]:
         """CENs and named exams in `args`, and whatever was left that is neither."""
@@ -336,18 +351,22 @@ class CommandHandler:
         if user is None:
             self._save(chat_id, Filters())
             hello = ("Hi! I send <b>exam notices</b> from\n"
-                     f"<b>{html.escape(self._boards_text(self.board_keys))}</b> as soon as they are out:\n"
-                     "results, admit cards, answer keys and more.")
+                     f"<b>{html.escape(self._boards_text(self.board_keys))}</b>\n"
+                     "as soon as they are out: results,\nadmit cards, answer keys and more.")
         else:
             hello = "Welcome back!"
-        upsc = "upsc" in self.board_keys
+        upsc, bank = "upsc" in self.board_keys, self._bank
         lines = ["<b>Choose what you want</b>",
                  "/all - every RRB notice"]
         if upsc:
             lines += ["/exam upsc - every UPSC notice", "/exam defence - only CDS and NDA"]
+        if bank:
+            lines.append("/exam bank - every IBPS and RBI notice")
         lines.append("/follow 06/2024 - one RRB exam (CEN)")
         if upsc:
             lines.append("/follow cds 2027 - one UPSC exam")
+        if bank:
+            lines.append("/follow ibps po - one bank exam")
         lines += ["/region Mumbai - one RRB region",
                   "/category post - one stage: pre, exam, post",
                   "",
@@ -357,7 +376,7 @@ class CommandHandler:
         return (hello + "\n\n" + "\n".join(lines) + "\n\n" + self.summary(chat_id) + "\n\n" + UNOFFICIAL)
 
     def cmd_help(self, chat_id: int, args: str) -> str:
-        upsc = "upsc" in self.board_keys
+        upsc, bank = "upsc" in self.board_keys, self._bank
         choose = ["<b>Choose alerts</b>",
                   "/all - every notice from your boards"]
         if upsc:
@@ -366,6 +385,8 @@ class CommandHandler:
                    "/follow RPF 01/2024 - an RPF exam"]
         if upsc:
             choose.append("/follow cds 2027 - a UPSC exam by name")
+        if bank:
+            choose.append("/follow ibps po - a bank exam by name")
         choose += ["/region Mumbai - only that RRB region",
                    "/category post - one stage: pre, exam, post"]
         undo = ["<b>Undo</b>"]
@@ -382,9 +403,16 @@ class CommandHandler:
                  "/terms - rules of this free service"]
         know = ["<b>Good to know</b>"]
         if upsc:
-            know += ["Boards: rrb, upsc, defence (CDS, NDA)",
-                     "UPSC exams: cse, cds, nda, capf, ifos,",
+            know.append("Boards: rrb, upsc, defence (CDS, NDA)" + ("," if bank else ""))
+            if bank:
+                know.append("ibps, rbi, bank (IBPS and RBI)")
+            know += ["UPSC exams: cse, cds, nda, capf, ifos,",
                      "ese, cms, ies/iss, geo (year optional)"]
+        if bank:
+            know += ["Bank exams: ibps po, ibps clerk, ibps so,",
+                     "ibps rrb, rbi grade b, rbi assistant",
+                     "<b>rrb</b> = Railways. <b>ibps rrb</b> = Regional",
+                     "Rural Banks, a different exam."]
         know.append(f"Up to {MAX_FOLLOWS} follows in all")
         combine = ["A notice must match <b>all</b> your filters:",
                    "/follow 06/2024 + /region Mumbai",
@@ -407,11 +435,17 @@ class CommandHandler:
             return ("<b>Exam boards</b>\n" + self._boards_list() + "\n\n"
                     f"Yours: {html.escape(self._boards_text(f.boards))}\n"
                     "Add: /exam upsc. Several: /exam rrb upsc. Remove: /unexam rrb.")
+        if "ibps" in self.board_keys and _IBPS_RRB.search(args):
+            return RRB_MEANINGS + "\n\nFor both boards, IBPS and Railway RRB: /exam rrb, ibps"
         if args.strip().lower() == "all":
             keys = list(self.board_keys)
         else:
             keys, bad = self._parse_boards(args)
             if bad is not None:
+                exams, rest = parse_exams(args, set(self.board_keys))
+                if exams and not rest:
+                    return (f"{html.escape(', '.join(exam_label(e) for e in exams))} is an exam, not a board. "
+                            f"Follow it with: /follow {_quote(args)}")
                 return (f"I don't know the exam board “{_quote(bad)}”. The boards are:\n" + self._boards_list())
         if not f.active:
             # They got nothing yet: these boards are exactly what they want, all of it.
@@ -431,6 +465,9 @@ class CommandHandler:
         f = self._filters(chat_id)
         if not args:
             return "Which board? For example: /unexam rrb (or /unexam all)"
+        if "ibps" in self.board_keys and _IBPS_RRB.search(args):
+            return ("“IBPS RRB” (Regional Rural Banks) is an exam: /unfollow ibps rrb stops it.\n"
+                    "To remove a board: /unexam rrb (Railways) or /unexam ibps.")
         if args.strip().lower() == "all":
             gone = list(f.boards)
         else:
@@ -455,6 +492,8 @@ class CommandHandler:
         cens, exams, bad = self._parse_follows(args)
         if bad or not (cens or exams):
             word = bad or args
+            if "ibps" in self.board_keys and re.fullmatch(r"rrbs?", word.strip().lower()):
+                return RRB_MEANINGS
             board = parse_board(word)
             if board in self.board_keys + self.group_keys:
                 return (f"To get every {html.escape(board_label(board))} notice, use /exam {board}. "
@@ -472,10 +511,12 @@ class CommandHandler:
         named = html.escape(", ".join(new_cens + [exam_label(e) for e in new_exams]))
         asked = html.escape(", ".join(cens + [exam_label(e) for e in exams]))
         head = f"Following {named}." if (new_cens or new_exams) else f"You already follow {asked}."
-        outside = sorted({board_label(exam_board(e)) for e in new_exams if exam_board(e) not in f.boards})
+        if re.search(r"\b20\d\d\b", args) and any(exam_board(e) in ("ibps", "rbi") for e in exams):
+            head += " IBPS and RBI exams are followed without a year."
+        outside = sorted({exam_board(e) for e in new_exams if not includes_board(f.boards, exam_board(e))})
         if outside:
-            head += (f" You'll get it even though {html.escape(', '.join(outside))} isn't one of your boards "
-                     f"(/exam {exam_board(new_exams[0])} would add all of it).")
+            head += (f" You'll get it even though {html.escape(', '.join(map(board_label, outside)))} isn't one of "
+                     f"your boards (/exam {outside[0]} would add all of it).")
         if was_all:
             head += " You no longer get everything, only notices matching your filters."
         return head + "\n\n" + self.summary(chat_id, f)

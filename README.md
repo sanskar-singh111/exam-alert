@@ -1,8 +1,9 @@
 # exam-alert
 
 > **Unofficial.** Not affiliated with the Railway Recruitment Boards (RRB), the Union
-> Public Service Commission (UPSC), Indian Railways or any government body. Always confirm
-> a notice on the official website.
+> Public Service Commission (UPSC), the Institute of Banking Personnel Selection (IBPS), the
+> Reserve Bank of India (RBI), Indian Railways or any government body. Always confirm a
+> notice on the official website.
 > See [PRIVACY.md](PRIVACY.md) and [TERMS.md](TERMS.md).
 
 Watches Indian government exam websites and sends a **Telegram** message when a
@@ -10,7 +11,7 @@ new notice appears (results, answer keys, admit cards, notifications).
 
 The owner of the bot gets every notice plus health messages; other people can
 choose what they get with bot commands (`/exam upsc`, `/follow 06/2024`,
-`/follow cds`, `/region Mumbai`, ...), see section 5. Who may use it is set by the access mode and the owner's
+`/follow cds`, `/exam bank`, `/region Mumbai`, ...), see section 5. Who may use it is set by the access mode and the owner's
 `/allow` and `/deny`.
 
 Sources currently configured, by exam board:
@@ -20,6 +21,10 @@ Sources currently configured, by exam board:
   only redirect there or are offline.
 - **UPSC**: the "What's New" list on `https://www.upsc.gov.in/home/` (civil services,
   CDS, NDA & NA, CAPF, ESE and every other UPSC exam and recruitment).
+- **IBPS**: the newest notices on `https://www.ibps.in/` and its Recent Updates page (PO, Clerk, SO and RRB, which
+  here means Regional Rural Banks, not Railways).
+- **RBI**: the Vacancies and Results pages of `https://opportunities.rbi.org.in/`, without
+  contract posts such as medical consultants.
 
 ## How to use the bot
 
@@ -29,9 +34,10 @@ Telegram. Open it, send `/start`, then choose what you want:
 | Command | What it does |
 |---|---|
 | `/start` | Welcome and a short how-to |
-| `/exam upsc` | Choose exam boards: `rrb`, `upsc`, or `defence` (only CDS and NDA from UPSC) |
+| `/exam upsc` | Choose exam boards: `rrb`, `upsc`, `ibps`, `rbi`, or a group: `defence` (only CDS and NDA from UPSC), `bank` (IBPS and RBI) |
 | `/follow 06/2024` | Notices for one RRB exam (its CEN number); RPF: `/follow RPF 01/2024` |
 | `/follow cds 2027` | Notices for one UPSC exam by name (the year is optional) |
+| `/follow ibps po` | Notices for one bank exam: `ibps po`, `ibps clerk`, `ibps so`, `ibps rrb`, `rbi grade b`, `rbi assistant` |
 | `/region Mumbai` | Only notices from that RRB region |
 | `/category post` | Only one stage: `pre` (notifications), `exam` (admit cards), `post` (answer keys, results) |
 | `/all` | Every notice from your boards |
@@ -48,8 +54,8 @@ Details in section 5. To run your own copy, read on.
 ## How it works / what you need
 
 **How it works.** Each source in `sources.yaml` is a web page with a list of
-notices, and belongs to an exam board (RRB or UPSC). The app fetches every page on a
-schedule (each source every 15 minutes), picks out the notices (with a CSS selector,
+notices, and belongs to an exam board (RRB, UPSC, IBPS or RBI). The app fetches every page
+on a schedule (every 15 minutes, IBPS every 5, RBI every 30), picks out the notices (with a CSS selector,
 or for UPSC from the data embedded in the page), and compares them with a
 SQLite database of notices it has already seen. A new notice is sent to Telegram
 at once and marked as alerted only after Telegram confirms delivery. Bot
@@ -164,9 +170,11 @@ python -m exam_alert --console         :: print alerts here instead of sending t
   the title: Result, Answer key, Admit card, Notification, Selection list,
   Document verification, Exam city, Exam schedule, Medical exam, and so on
   (`Notice` when it can't be told). This word is only for display; `/category`
-  still uses the RRB tab or the UPSC stage. The title is shown as the site
-  writes it, RRB's date included. Times are IST; the year is left out when it is
-  the current one. A UPSC alert has no regions line. The link is never in the text:
+  still uses the RRB tab, or the stage read from the title on other boards. The title is
+  shown as the site writes it, RRB's date included; IBPS and RBI titles get the date shown
+  next to them on the site. Times are IST; the year is left out when it is
+  the current one. Only RRB alerts have a regions line. An IBPS RRB alert says
+  "RRB here: Regional Rural Banks, not Railways". The link is never in the text:
   it is the "Open notice" button, sent again with every edit so it stays.
 - **Region order.** Each person sees their own `/region` regions first, then the
   region the notice was found on (the page the button opens), then the rest
@@ -229,10 +237,11 @@ People talk to the bot in a private chat. Groups and channels are ignored.
 |---|---|
 | `/start` | Welcome and a short how-to |
 | `/help` | All commands |
-| `/exam upsc` | Choose exam boards: `rrb`, `upsc`, `defence`. Several: `/exam rrb upsc`; `/exam all`; `/exam` alone lists them and shows yours. If you weren't getting anything yet, `/exam upsc` means "every UPSC notice"; otherwise it adds UPSC to what you have |
+| `/exam upsc` | Choose exam boards: `rrb`, `upsc`, `ibps`, `rbi`, `defence`, `bank`. Several: `/exam rrb upsc`; `/exam all`; `/exam` alone lists them and shows yours. If you weren't getting anything yet, `/exam upsc` means "every UPSC notice"; otherwise it adds UPSC to what you have |
 | `/unexam rrb` | Remove a board (`/unexam all`) |
 | `/follow 06/2024` | Notices for that RRB CEN (several at once: `/follow 06/2024 07/2024`). RPF notices number their CENs separately: `/follow RPF 01/2024` |
 | `/follow cds 2027` | Notices for a UPSC exam by name: `cse` (or `ias`), `cds`, `nda`, `capf`, `ifos`, `ese`, `cms`, `ies/iss`, `geo`. The year is optional. Up to 20 follows in all (CENs and exams) |
+| `/follow ibps po` | Notices for a bank exam by name: `ibps po`, `ibps clerk`, `ibps so`, `ibps rrb`, `rbi grade b`, `rbi assistant` (`po`, `clerk`, `so`, `grade b` and `assistant` work too). No year: IBPS titles have none, and RBI's panel year often isn't the year a notice comes out |
 | `/unfollow 06/2024` | Stop following it (`/unfollow cds` also stops `cds 2027`; `/unfollow all`: every one) |
 | `/region Mumbai` | Only RRB notices from that region. Case doesn't matter; close misspellings get a suggestion ("Did you mean: Mumbai?"); old names like Bangalore or Trivandrum work. Several: `/region Mumbai, Patna` |
 | `/unregion Mumbai` | Remove a region (`/unregion all`) |
@@ -248,12 +257,18 @@ unofficial. `/privacy` and `/terms` also work for chats that aren't allowed yet 
 store nothing). If you run your own copy, change the links and contact address at the
 top of `exam_alert/commands.py`, and the two files, to your own.
 
-**Exam boards.** Each source belongs to a board (`board:` in `sources.yaml`): `rrb` or
-`upsc`. People pick boards with `/exam`; `defence` is not a board of its own but the
-defence officer exams of UPSC (CDS and NDA & NA), so `/exam defence` gives those
-without the rest of UPSC. New people start on RRB, as the bot always did, and
+**Exam boards.** Each source belongs to a board (`board:` in `sources.yaml`): `rrb`,
+`upsc`, `ibps` or `rbi`. People pick boards with `/exam`; `defence` is not a board of its
+own but the defence officer exams of UPSC (CDS and NDA & NA), so `/exam defence` gives
+those without the rest of UPSC. `bank` is short for IBPS and RBI together. New people start on RRB, as the bot always did, and
 everyone who used the bot before boards existed was moved to exactly RRB (database
 v6), so nobody gets another board's notices without asking for it.
+
+**RRB or RRB?** The board `rrb` is always the Railway Recruitment Boards. IBPS also has an
+exam called RRB, for the Regional Rural Banks. It is only ever `ibps rrb`: `/follow rrb`
+and `/exam ibps rrb` change nothing and explain the two instead, someone on the RRB board
+never gets an IBPS notice because of the name, and `/follow ibps rrb` never gives a
+Railway one.
 
 **Matching.** A notice goes to a person if it is on one of their boards and matches
 **all** the filters they set that apply to its board:
@@ -267,9 +282,9 @@ v6), so nobody gets another board's notices without asking for it.
   you get every RRB notice and only the CDS ones from UPSC. An exam followed by name
   reaches you even if its board isn't one of yours.
 - `/region` applies only to RRB notices.
-- `/category` applies on every board. UPSC has no tabs, so its stage is read from the
-  title ("Final Result", "e-Admit Card", "Examination Notification", ...). A UPSC notice
-  whose stage can't be told is still sent to people who set `/category`, rather than
+- `/category` applies on every board. UPSC and IBPS have no tabs, so the stage is read from
+  the title ("Final Result", "e-Admit Card", "Online Exam Call Letter", ...). RBI's
+  Vacancies page is `pre` and its Results page `post`. A UPSC or IBPS notice whose stage can't be told is still sent to people who set `/category`, rather than
   silently missed.
 
 Someone who hasn't set any filter (and hasn't used `/all` or `/exam`) gets nothing yet.
@@ -585,10 +600,10 @@ Change the texts at the top of the script for your own bot first.
 ### Preview the message layout
 
 `scripts/send_preview.py` makes sample messages with the app's own code (an RRB
-alert on many regions, a UPSC alert, an alert with an update line, the daily
-check-in and `/help`) in a throwaway database, and sends them, each marked
+alert on many regions, a UPSC alert, an alert with an update line, two IBPS alerts, an
+RBI alert, the daily check-in and `/help`) in a throwaway database, and sends them, each marked
 `PREVIEW`, to the owner chat only. It never opens the live database. Without
-`--send` it only prints them:
+`--send` it only prints them; `--only ibps,rbi` picks some of them by name:
 
 ```bash
 sudo -u examalert /opt/exam-alert/venv/bin/python /opt/exam-alert/scripts/send_preview.py
@@ -747,7 +762,11 @@ Add an entry to `sources.yaml`:
 ```
 
 A new board needs an entry in `BOARDS` in `exam_alert/boards.py` (and, for following
-its exams by name, entries in `EXAMS`).
+its exams by name, entries in `EXAMS`). A new source's first check records what is on the
+page without alerting anyone, and people get a new board only after choosing it.
+`html_list` has more options for pages that need them (a title made of several parts, a
+date, `exclude` for notices to record without an alert): see the top of
+`exam_alert/adapters/html_list.py`.
 
 Open the page in a browser, right-click a notice, choose **Inspect**, and pick a
 selector that matches every notice row. If a site can't be handled by a
@@ -801,7 +820,19 @@ selector, write a custom adapter (see `exam_alert/adapters/__init__.py`).
   If UPSC changes that, the page shows no notices, which counts as a failed check: the
   owner gets the usual warning after a few in a row.
 - The UPSC list has no tabs, so its stage (pre, exam, post) is guessed from words in the
-  title and can be wrong or missing.
+  title and can be wrong or missing. The same goes for IBPS.
+- The IBPS home page shows only its 4 newest notices, so it is checked every 5 minutes, and
+  the longer Recent Updates page every 15. That page doesn't list everything, so a notice
+  can still be missed if IBPS posts more than 4 within 5 minutes. When IBPS removes one, an
+  older one moves up; it is recorded without an alert if it is more than 7 days old.
+- A notice on both IBPS pages is one alert because its text and date are the same on both
+  (`match_selector`). If IBPS ever words it differently on the two, it is alerted twice.
+- RBI notices about contract posts (titles with engagement, consultant, pharmacist, contract,
+  part-time, young professional or intern, as whole words) are recorded but never alerted; the list is
+  `exclude` in `sources.yaml`. A real exam with one of those words in its title would be
+  left out too.
+- RBI's site has bot protection. If it answers with a CAPTCHA page, the bot doesn't try to
+  solve it: the check counts as failed, with the usual warning after a few in a row.
 
 ## License
 

@@ -10,12 +10,15 @@ Run it where .env is, e.g. on the server:
     sudo -u examalert /opt/exam-alert/venv/bin/python /opt/exam-alert/scripts/send_preview.py
     sudo -u examalert /opt/exam-alert/venv/bin/python /opt/exam-alert/scripts/send_preview.py --send
 
-The samples are:
+The samples are (--only picks some, e.g. --only ibps,rbi: names that contain one of the words):
   1. an RRB alert on many regions (as read by someone with /region Mumbai, Patna)
   2. a UPSC alert
   3. an RRB alert with the "Update: previous entry" line
-  4. the daily check-in (with example numbers)
-  5. /help as the owner sees it
+  4. an IBPS alert
+  5. an IBPS alert for the Regional Rural Banks exam, whose title has "RRB" in it
+  6. an RBI alert
+  7. the daily check-in (with example numbers)
+  8. /help as the owner sees it
 """
 
 from __future__ import annotations
@@ -109,6 +112,20 @@ def build_samples(sources: list[SourceConfig], folder: Path) -> list[tuple[str, 
                   is_baseline=True)
     store.add_new([Notice("(06/2024) Document Verification (19-12-2026)", link, siliguri.name, seen_at=now)])
     dispatch(store, out, sources, access, now=now)
+
+    # 4-6. IBPS (the second one is Regional Rural Banks, not Railways) and RBI. Real titles.
+    ibps = next(s for s in sources if s.board == "ibps")
+    rbi = next(s for s in sources if s.name == "RBI Results")
+    for src, title, url in (
+            (ibps, "CRP-PO/MTs-XVI: Corrigendum dated 24.12.2026 in connection with CRP-PO/MTs-XVI (24 Dec 2026)",
+             "https://www.ibps.in/index.php/management-trainees-xvi/"),
+            (ibps, "CRP-RRBs-XV: Scores of Online Preliminary Examination for CRP-RRBs-XV - Officers Scale I "
+                   "(18 Dec 2026)", "https://www.ibps.in/index.php/rural-bank-xv/"),
+            (rbi, "Scorecard and Cut-off Marks for Recruitment of Officers in Grade \u2018B\u2019 (DR) \u2013 General "
+                  "Cadre - PY 2026 (29 Oct 2026)",
+             "https://www.rbi.org.in/Scripts/Res_Ofcr_GRD_B_Gn_PH_II_2026.aspx")):
+        store.add_new([Notice(title, url, src.name, seen_at=now, board=src.board)])
+        dispatch(store, out, sources, access, now=now)
     store.close()
 
     day = _ExampleDay(folder / "preview.db", owner_chat_id=SAMPLE_OWNER)
@@ -116,10 +133,11 @@ def build_samples(sources: list[SourceConfig], folder: Path) -> list[tuple[str, 
     help_text = CommandHandler(day, sources, access, version="preview").handle(SAMPLE_OWNER, "/help")
     day.close()
 
-    names = ["RRB alert, many regions", "UPSC alert", "Alert with the Update line"]
+    names = ["RRB alert, many regions", "UPSC alert", "RRB alert with the Update line", "IBPS alert",
+             "IBPS alert, Regional Rural Banks", "RBI alert"]
     samples = [(name, text, button) for name, (text, button) in zip(names, out.messages)]
-    if len(samples) != 3:
-        raise RuntimeError(f"expected 3 sample alerts, made {len(out.messages)}")
+    if len(out.messages) != len(names):
+        raise RuntimeError(f"expected {len(names)} sample alerts, made {len(out.messages)}")
     return samples + [("Daily check-in", checkin, None), ("/help (owner)", help_text, None)]
 
 
@@ -132,12 +150,19 @@ def main() -> int:
     parser.add_argument("--env-file", type=Path, default=DEFAULT_ENV,
                         help=f".env with TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID (default {DEFAULT_ENV})")
     parser.add_argument("--sources", type=Path, default=ROOT / "sources.yaml")
+    parser.add_argument("--only", default="", help="comma-separated words; only samples whose name has one of them")
     parser.add_argument("--send", action="store_true", help="really send them (otherwise only print)")
     args = parser.parse_args()
 
     sources = load_sources(args.sources)
     with tempfile.TemporaryDirectory(prefix="exam-alert-preview-") as tmp:
         samples = build_samples(sources, Path(tmp))
+    words = [w.strip().lower() for w in args.only.split(",") if w.strip()]
+    if words:
+        samples = [s for s in samples if any(w in s[0].lower() for w in words)]
+        if not samples:
+            print(f"No sample matches --only {args.only}.", file=sys.stderr)
+            return 1
     total = len(samples)
 
     if not args.send:

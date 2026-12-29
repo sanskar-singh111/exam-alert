@@ -74,7 +74,9 @@ def check_source(src: SourceConfig, store: NoticeStore, fetcher: Fetcher) -> Che
         _track_health(store, src, ok=False, error=result.error)
         return result
     else:
-        result.new = store.add_new(notices)
+        for n in store.add_new([n for n in notices if n.silent], is_baseline=True):
+            log.info("%s: recorded without an alert: %s", src.name, n.title)
+        result.new = store.add_new([n for n in notices if not n.silent])
         log.info("%s: %d on page, %d new", src.name, len(notices), len(result.new))
     _track_health(store, src, ok=True, on_page=len(notices), new_count=len(result.new))
     return result

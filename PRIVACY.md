@@ -4,7 +4,8 @@ This is about the Telegram bot **ResultPing** ([@ResultPing_bot](https://t.me/Re
 which runs the code in this repository.
 
 **Unofficial.** ResultPing is a free, personal project. It is not affiliated with the
-Railway Recruitment Boards (RRB), the Union Public Service Commission (UPSC), Indian
+Railway Recruitment Boards (RRB), the Union Public Service Commission (UPSC), the
+Institute of Banking Personnel Selection (IBPS), the Reserve Bank of India (RBI), Indian
 Railways or any government body. Always confirm a notice on the official website.
 
 ## What is stored

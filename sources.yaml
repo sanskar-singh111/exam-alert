@@ -2,13 +2,15 @@
 #
 #   name      unique ID; it is stored in the database, so don't rename it.
 #   label     optional short name used in alerts ("Regions: Chandigarh, ...").
-#   board     optional exam board, "rrb" (default) or "upsc". People choose boards with /exam;
+#   board     optional exam board: "rrb" (default), "upsc", "ibps" or "rbi". People choose boards with /exam;
 #             everyone who used the bot before boards existed gets RRB only.
 #   selector  CSS selector matching ONE element per notice. If it matches an <a>,
 #             that link is used; otherwise the first <a href> inside it.
 #   categories optional {container selector: category}. A notice inside a matching
 #             container gets that category in the alert.
 #   adapter   optional, defaults to "html_list" (the generic, config-driven adapter).
+#   title_selectors, date_selector, date_heading, date_format, max_age_days, match_selector, exclude
+#             optional extras of html_list; see exam_alert/adapters/html_list.py.
 #   enabled   optional, set to false to pause a source.
 #   check_interval_minutes is never allowed below 5.
 #
@@ -168,3 +170,70 @@ sources:
     adapter: upsc_whats_new
     url: https://www.upsc.gov.in/home/
     check_interval_minutes: 15
+
+  # IBPS: the newest notices on the home page (4 cards, each with a program such as
+  # "CRP-PO/MTs-XVI", a line of text and a date). No tabs: the stage is read from the title.
+  # Only 4 are shown, so it is checked every 5 minutes, and "IBPS Updates" below reads the
+  # longer list. Both show the same text and date; match_selector makes them one notice.
+  # When IBPS removes a card, an older one moves up; max_age_days keeps that one silent.
+  # Checked from the VM on 2026-12-29: HTTP 200, valid SSL, 4 cards.
+  # "RRB" in an IBPS title means Regional Rural Banks, never the Railway boards above.
+  - name: IBPS
+    label: IBPS
+    board: ibps
+    url: https://www.ibps.in/
+    selector: "div.custom-card"
+    categories: {}
+    title_selectors: ["h3.heading-details", "p.sub-heading"]
+    date_selector: "span.crpdate"
+    date_format: "Posted on %d %b, %Y"
+    match_selector: "p.sub-heading"
+    max_age_days: 7
+    check_interval_minutes: 5
+
+  # IBPS "Recent Updates" (View All on the home page): about 20 entries, without the program
+  # as a heading. Catches what the 4 cards miss when several notices come out together. It
+  # doesn't list everything (e.g. some call letters), so it is not a replacement.
+  # Checked from the VM on 2026-12-29: HTTP 200, 23 entries, the 4 cards among them.
+  - name: IBPS Updates
+    label: IBPS Updates
+    board: ibps
+    url: https://www.ibps.in/index.php/crp-updates/
+    selector: "div.elementor-shortcode a[href]:has(div.detail-list)"
+    categories: {}
+    title_selectors: ["div.detail-second-heading"]
+    date_selector: "div.detail-first-heading"
+    date_format: "%d %b %y"
+    match_selector: "div.detail-second-heading"
+    max_age_days: 7
+    check_interval_minutes: 15
+
+  # RBI: two pages of the recruitment site, each a table of dates and links. Many entries
+  # are not exams (doctors, pharmacists and other contract posts); `exclude` records those
+  # without an alert (whole words only, so "contract" is not found in "contraction").
+  # Checked from the VM on 2026-12-29: HTTP 200, 10 vacancies, 20 results.
+  # The site has bot protection that sometimes answers with a CAPTCHA page instead. That
+  # page has no notices, so it counts as a failed check; the bot never tries to solve it.
+  # Some rows have an empty link before the real one; links without text are skipped.
+  # Checked every 30 minutes, to go easy on the site.
+  - name: RBI Vacancies
+    label: RBI Vacancies
+    board: rbi
+    url: https://opportunities.rbi.org.in/Scripts/Vacancies.aspx
+    selector: "table.tablebg a[href]"
+    categories: {"table.tablebg": "Pre-exam (notifications, applications)"}
+    date_heading: "table.tablebg td.tableheader"
+    date_format: "%b %d, %Y"
+    exclude: &rbi_not_exams '\b(engagements?|consultants?|pharmacists?|contracts?|contractual|part[-\s]*time|young professionals?|interns?|internships?)\b'
+    check_interval_minutes: 30
+
+  - name: RBI Results
+    label: RBI Results
+    board: rbi
+    url: https://opportunities.rbi.org.in/Scripts/resultsnew.aspx
+    selector: "table.tablebg a[href]"
+    categories: {"table.tablebg": "Post-exam (answer keys, results)"}
+    date_heading: "table.tablebg td.tableheader"
+    date_format: "%b %d, %Y"
+    exclude: *rbi_not_exams
+    check_interval_minutes: 30

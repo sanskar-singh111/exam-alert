@@ -34,7 +34,7 @@ from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta
 from zoneinfo import ZoneInfo
 
-from .boards import BOARDS, DEFAULT_BOARD, board_label, has_regions, stage_label
+from .boards import BOARDS, DEFAULT_BOARD, board_label, has_regions, stage_label, title_note
 from .config import SourceConfig
 from .models import title_date, utc_now
 from .storage import AlertMessage, NoticeStore, OutboxItem, StoredNotice, User
@@ -193,7 +193,7 @@ def alert_header(g: NoticeGroup, catalog: Catalog) -> str:
     """First line: board and stage, e.g. '<b>RRB  |  Result</b>'."""
     board = catalog.board_of(g.first_source)
     name = board_label(board) if board else catalog.labels.get(g.first_source, g.first_source)
-    return f"<b>{html.escape(name)}{HEADER_SEP}{stage_label(g.title)}</b>"
+    return f"<b>{html.escape(name)}{HEADER_SEP}{stage_label(g.title, board or DEFAULT_BOARD)}</b>"
 
 
 def format_alert(g: NoticeGroup, catalog: Catalog, own_regions: list[str] = ()) -> str:
@@ -218,6 +218,9 @@ def format_alert(g: NoticeGroup, catalog: Catalog, own_regions: list[str] = ()) 
         labels = ordered_regions(g, catalog, own_regions)
         regions = format_regions(labels, catalog.region_totals.get(board, 0))
         facts.append(f"{'Region' if len(labels) == 1 else 'Regions'}: {html.escape(regions)}")
+    note = title_note(g.title, board)
+    if note:
+        facts.append(html.escape(note))
     facts.append(f"Found: {fmt_when(g.first_seen)}")
     if g.previous_entry:
         facts.append(f"Update: previous entry {fmt_day(g.previous_entry, g.first_seen.astimezone(IST).date())}")
@@ -445,7 +448,8 @@ def _deliver_to_chat(store: NoticeStore, notifier: Notifier, chat: int, catalog:
     # Rows whose title this chat already got are tracked, not re-sent. They are
     # attached to the chat's latest alert for that title, so the edit step adds
     # their region while that alert is recent. A region seeing the title for the
-    # first time after the latest alert's edit window gets its own alert.
+    # first time after the latest alert's edit window gets its own alert. Boards without
+    # regions never do that: a second page showing the same notice is not news.
     all_pending = store.pending_deliveries(chat)
     latest: dict[str, StoredNotice] = {}       # newest sent row per title
     recorded: dict[str, set[str]] = {}         # regions this chat already has per title
@@ -462,7 +466,9 @@ def _deliver_to_chat(store: NoticeStore, notifier: Notifier, chat: int, catalog:
             pending.append(r)
             continue
         last = latest.get(r.group_key)
-        if last and now - last.alerted_at >= EDIT_WINDOW and r.source not in recorded[r.group_key]:
+        board = catalog.board_of(r.source)
+        regional = has_regions(board) or board not in BOARDS
+        if regional and last and now - last.alerted_at >= EDIT_WINDOW and r.source not in recorded[r.group_key]:
             pending.append(r)
             late += 1
         else:

@@ -88,6 +88,9 @@ class Notice:
     seen_at: datetime = field(default_factory=utc_now)
     category: str | None = None   # e.g. which tab of the page it was listed under
     board: str = "rrb"            # exam board of its source (sources.yaml `board:`)
+    silent: bool = False          # recorded, but never alerted (not an exam notice, or an old one)
+    match: str = ""               # the text to group by, when two pages show the same notice under
+                                  # slightly different titles (default: the title)
 
     @property
     def hash(self) -> str:
@@ -95,4 +98,6 @@ class Notice:
 
     @property
     def group_key(self) -> str:
+        if self.match:      # words only: "CRP- PO" is "CRP-PO", but "Scale I & II" is not "Scale III"
+            return group_key(re.sub(r"[\W_]+", " ", normalize_title(self.match)), self.board)
         return group_key(self.title, self.board)

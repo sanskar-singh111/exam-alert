@@ -45,15 +45,16 @@ DISPATCH_STALE_AFTER = timedelta(minutes=5)
 
 def plan_start_times(sources: list[SourceConfig], last_checked: dict[str, datetime | None],
                      now: datetime) -> dict[str, datetime]:
-    """First check time per source, spread evenly across the interval.
+    """First check time per source, spread out evenly.
 
     With 21 sources every 15 minutes that is one request about every 43 seconds
-    instead of 21 at once. A source checked recently (e.g. before a restart)
+    instead of 21 at once. The gap follows from all sources together, so one that is
+    checked more often doesn't squeeze the others into a burst. A source checked recently (e.g. before a restart)
     waits out the rest of its interval.
     """
     if not sources:
         return {}
-    spacing = timedelta(minutes=min(s.check_interval_minutes for s in sources)) / len(sources)
+    spacing = timedelta(minutes=1 / sum(1 / s.check_interval_minutes for s in sources))
     earliest = now + timedelta(seconds=5)
     desired = []
     for s in sources:

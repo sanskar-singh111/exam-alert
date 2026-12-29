@@ -24,24 +24,24 @@ from dotenv import load_dotenv
 ROOT = Path(__file__).resolve().parent.parent
 
 SHORT_DESCRIPTION = (
-    "Unofficial alerts for new RRB and UPSC exam notices: results, answer keys, admit cards. "
-    "Not linked to RRB or UPSC."
+    "Unofficial alerts for new RRB, UPSC, IBPS and RBI exam notices. "
+    "Not linked to any of them."
 )
 
 DESCRIPTION = (
-    "Get a Telegram message when a new notice appears on the RRB regional websites or the UPSC "
-    "website: results, answer keys, admit cards, notifications. Choose RRB, UPSC or only the "
-    "defence exams (CDS, NDA) with /exam.\n\n"
-    "Unofficial: not affiliated with RRB, UPSC, Indian Railways or any government body. "
+    "Get a Telegram message when a new notice appears on the RRB (Railways), UPSC, IBPS or RBI "
+    "website: results, answer keys, admit cards, notifications. Choose boards with /exam, also "
+    "defence (CDS, NDA) or bank (IBPS, RBI).\n\n"
+    "Unofficial: not affiliated with RRB, UPSC, IBPS, RBI, Indian Railways or any government body. "
     "Always confirm on the official website.\n\n"
-    "Free, no guarantee of delivery or timing. Send /start to begin; "
-    "/privacy and /terms explain what is stored and the limits."
+    "Free, no guarantee of delivery or timing. Send /start to begin. "
+    "See /privacy and /terms."
 )
 
 COMMANDS = [
     ("start", "Start and see how it works"),
-    ("exam", "Choose exam boards: /exam upsc, /exam defence"),
-    ("follow", "One exam: /follow 06/2024 (RRB) or /follow cds"),
+    ("exam", "Choose exam boards: /exam upsc, /exam bank"),
+    ("follow", "One exam: /follow 06/2024 (RRB), cds, ibps po"),
     ("region", "Only RRB notices from a region, e.g. /region Mumbai"),
     ("category", "Only one stage: pre, exam or post"),
     ("all", "Every notice from your boards"),
